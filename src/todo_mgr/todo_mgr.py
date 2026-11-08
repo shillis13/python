@@ -408,6 +408,37 @@ def todo_to_dict(todo: Todo, ref: str = "") -> dict:
     }
 
 
+# todo_1447: top-level directories that hold todos without being todos themselves.
+_TODO_CONTAINERS = ("completed", "trash")
+
+
+def _is_todo_dir(path: Path) -> bool:
+    """A todo directory meets the Unified Work Tracking floor: notes.md OR a one-line summary."""
+    return (path / "notes.md").exists() or (path / "summary").exists()
+
+
+def _in_todo_hierarchy(path: Path) -> bool:
+    """todo_1447: True when `path` sits directly under the todos root, a container, or a todo directory.
+
+    Every ancestor between `path` and CURRENT_ROOT must itself be a todo directory, except a container
+    (completed/, trash/) directly under the root. Any other directory (data/, review_*/, testDir/, a pytest
+    temp tree) is a boundary, and nothing beneath it is a todo. Only ancestors are checked here; callers
+    apply their own test to `path` itself. See todo_mgr_spec.md, "What counts as a todo (todo_1447)".
+    """
+    try:
+        ancestors = path.relative_to(CURRENT_ROOT).parts[:-1]
+    except ValueError:
+        return False
+    cur = CURRENT_ROOT
+    for depth, part in enumerate(ancestors):
+        cur = cur / part
+        if depth == 0 and part in _TODO_CONTAINERS:
+            continue
+        if not _is_todo_dir(cur):
+            return False
+    return True
+
+
 def load_todos(include_completed: bool = False, include_trash: bool = False) -> dict[Path, Todo]:
     """Load all todos from filesystem.
 
@@ -442,6 +473,9 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
         has_notes = (todo_dir / "notes.md").exists()
         has_summary = (todo_dir / "summary").exists()
         if not has_notes and not has_summary:
+            continue
+        # todo_1447: a todo must sit directly under the root, a container, or another todo.
+        if not _in_todo_hierarchy(todo_dir):
             continue
 
         status = status_file.stem
@@ -3142,6 +3176,9 @@ def _candidate_todo_dirs() -> list[Path]:
         # Unified Work Tracking floor: rich notes.md OR one-line summary.
         if not ((candidate / "notes.md").exists() or (candidate / "summary").exists()):
             continue
+        # todo_1447: same hierarchy boundary as load_todos.
+        if not _in_todo_hierarchy(candidate):
+            continue
         found.append(candidate)
     return found
 
@@ -4393,7 +4430,8 @@ def get_next_todo_number() -> int:
         if not scan_dir.exists():
             continue
         for item in scan_dir.rglob("todo_*"):
-            if item.is_dir():
+            # todo_1447: folders past a hierarchy boundary never affect numbering.
+            if item.is_dir() and _in_todo_hierarchy(item):
                 match = re.match(r"todo_(\d{4})_", item.name)
                 if match:
                     num = int(match.group(1))

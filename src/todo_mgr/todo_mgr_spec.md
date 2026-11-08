@@ -94,6 +94,33 @@ todo_mgr
 - **Symlink Management:** when moving/duplicating, updates `scripts@` symlink to keep relative path valid; `link` operations create descriptive symlinks under `data/` (e.g., `sibling_analyzer -> ../../todo_analyzer_core`).
 - **Worker Task Hooks:** `create task` scaffolds YAML/MD spec under `ai_comms/<worker_type>/todo_<name>_<timestamp>/`. Inserts symlink + status flag in the originating todo. `list --type task` can optionally watch ai_comms for status updates (e.g., Completed, Failed).
 
+### What counts as a todo (todo_1447)
+**Terms.** *Todos root*: the `TODO_ROOT` directory. *Container*: a fixed top-level directory that holds todos
+without being one: `completed/` and `trash/`. *Todo directory*: a directory with `notes.md` or a one-line
+`summary` (the existing floor). *In the hierarchy*: a todo directory whose parent is the todos root, a
+container, or another todo directory in the hierarchy.
+
+**Rule.** Only directories in the hierarchy are todos. The walk descends only through todo directories in the
+hierarchy (and the containers at the top level). Any other directory, such as `data/`, `review_*/`, `testDir/`
+or a pytest temp directory, is a boundary, and nothing beneath it is a todo. So `todo_gp/todo_p/todo_c` is three
+todos. In `todo_p/testDir/todo_x`, `todo_p` is still a todo; `testDir` and `todo_x` are not.
+
+**Three uses of the same boundary:**
+- *Normal discovery* (list, show, json, children, find, kanban, parent/child resolution, and the workflow MCP,
+  which calls the engine): todo directories in the hierarchy that have a `<Status>.status` file. The
+  completed/trash switches decide whether todos under those containers are listed.
+- *Validation candidates* (`validate`): every todo directory in the hierarchy, with or without a `.status`
+  file, so validation can still report a todo that is missing its status. Containers are always included,
+  as today.
+- *ID allocation*: the next id is one more than the highest `todo_NNNN_` number among folders whose parent is
+  the root, a container, or an in-hierarchy todo directory, across the root, `completed/` and `trash/`,
+  whatever the list switches say. The numbered folder itself need not meet the floor, so a half-created or
+  damaged todo still reserves its number. A completed or trashed todo's number is never reused, and folders
+  past a boundary never affect numbering.
+
+**Unchanged:** the existing skips (`incoming/`, `groups/`, `__pycache__/`, template directories). Nothing is
+moved or deleted; folders past a boundary simply aren't treated as todos.
+
 ## Output Formats & UX
 - **Table:** default for list commands; uses monospace columns with status abbreviations (TR, NR, ...).
 - **Kanban board:** ASCII boxes similar to README examples, optionally colorized.
