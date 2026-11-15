@@ -121,6 +121,25 @@ todos. In `todo_p/testDir/todo_x`, `todo_p` is still a todo; `testDir` and `todo
 **Unchanged:** the existing skips (`incoming/`, `groups/`, `__pycache__/`, template directories). Nothing is
 moved or deleted; folders past a boundary simply aren't treated as todos.
 
+### A todo's title (todo_1450)
+**Terms.** *Title*: the text a person gave the todo. *Slug*: the sanitised, lowercased form used in the
+folder name (`todo_NNNN_<slug>`, where every character outside `[a-z0-9_]` becomes `_`). *H1*: the first
+`# ` heading in `notes.md`.
+
+**Rule.** The title is stored verbatim, and the slug is used only for the folder name.
+- *Where it lives:* in the H1 of `notes.md`, or in the first line of `summary` for a lightweight todo.
+  `extract_notes_metadata` reads it from there; the folder name is only a fallback for a todo with neither.
+- *Create:* every create path writes the title, capped at `MAX_TITLE_LEN`, exactly as given: no `_`→space,
+  no `.title()`, no case change. That covers the template branch, the no-template branch and lightweight
+  todos.
+  - When the template has an H1, `create` replaces it; when it has none, `create` inserts one at the top.
+  - `__TODO_NAME__` in a template expands to the same verbatim title.
+- *Edit title:* sets the H1 the same way, inserting one if the todo has none. It used to replace an existing
+  heading only, so on a todo without one the edit silently did nothing. The replacement text is used
+  literally, so a backslash in a title is not read as a regex escape.
+- *Unchanged:* slug generation, folder renames, and todos that already exist. Their original text is gone, so
+  they are not back-filled.
+
 ## Output Formats & UX
 - **Table:** default for list commands; uses monospace columns with status abbreviations (TR, NR, ...).
 - **Kanban board:** ASCII boxes similar to README examples, optionally colorized.

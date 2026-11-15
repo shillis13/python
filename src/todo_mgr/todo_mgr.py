@@ -1862,6 +1862,20 @@ def _cap_title(name: str) -> tuple[str, bool]:
     return cut.rstrip(" _"), True
 
 
+def _set_title_heading(content: str, title: str) -> str:
+    """Return notes content whose first `# ` heading is `title`, verbatim.
+
+    The title lives ONLY in that heading (extract_notes_metadata); without one the
+    reader falls back to the directory name, i.e. the slug, which has lost every
+    character outside [a-z0-9_] and all case (todo_1450). So the heading is
+    inserted at the top when absent rather than silently skipped. The replacement
+    is a function so backslashes in the title are not read as regex escapes.
+    """
+    if re.search(r'^# .+$', content, flags=re.MULTILINE):
+        return re.sub(r'^# .+$', lambda _m: f'# {title}', content, count=1, flags=re.MULTILINE)
+    return f"# {title}\n\n{content.lstrip(chr(10))}"
+
+
 def create_lightweight_todo(name: str, parent_dir: Path, summary: str) -> Path:
     """Create a minimal todo dir: summary + Triaging.status. No notes.md/data/.
 
@@ -1889,7 +1903,7 @@ def create_lightweight_todo(name: str, parent_dir: Path, summary: str) -> Path:
     elif truncated:
         body = capped_title + "\n\n" + " ".join(name.split())
     else:
-        body = capped_title.replace("_", " ")
+        body = capped_title  # verbatim — underscores are part of the title (todo_1450)
     (target_dir / "summary").write_text(body + "\n")
     (target_dir / "Triaging.status").touch()
     return target_dir
@@ -4502,7 +4516,7 @@ def create_todo_from_template(name: str, parent_dir: Path) -> Path:
 
 ### Dependencies
 """
-        (target_dir / "notes.md").write_text(notes_content)
+        (target_dir / "notes.md").write_text(_set_title_heading(notes_content, capped_title))
     else:
         # Copy from template
         shutil.copytree(template_dir, target_dir, symlinks=True)
@@ -4515,7 +4529,9 @@ def create_todo_from_template(name: str, parent_dir: Path) -> Path:
         # Update notes.md
         notes_path = target_dir / "notes.md"
         if notes_path.exists():
-            display_name = capped_title.replace("_", " ").title()
+            # The title is stored verbatim: no "_"->space, no .title() recasing
+            # (todo_1450). Only the directory slug is sanitised.
+            display_name = capped_title
             today = datetime.now().strftime("%Y-%m-%d")
             
             content = notes_path.read_text()
@@ -4527,8 +4543,8 @@ def create_todo_from_template(name: str, parent_dir: Path) -> Path:
             content = re.sub(r'\n*<!--\s*\n.*?\n-->\n*', '\n\n', content, flags=re.DOTALL)
             # Collapse excessive blank lines left by removal
             content = re.sub(r'\n{3,}', '\n\n', content)
-            notes_path.write_text(content)
-    
+            notes_path.write_text(_set_title_heading(content, capped_title))
+
     # Ensure data directory and status file exist (required for loading)
     (target_dir / "data").mkdir(exist_ok=True)
     if not any(target_dir.glob("*.status")):
@@ -5139,8 +5155,9 @@ def update_notes_field(notes_path: Path, field: str, value: str) -> None:
         content = notes_path.read_text()
 
         if field == "title":
-            # Replace first # heading
-            content = re.sub(r'^# .+$', f'# {value}', content, count=1, flags=re.MULTILINE)
+            # Replace the first # heading, or insert one if the todo has none
+            # (todo_1450: a heading-less todo's title edit used to be a no-op).
+            content = _set_title_heading(content, value)
 
         notes_path.write_text(content)
 
