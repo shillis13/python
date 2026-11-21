@@ -111,7 +111,8 @@ def test_removing_a_uri_that_is_not_a_reviewer_says_so(tree):
     assert out["success"] and out["not_reviewer"]
 
 
-@pytest.mark.parametrize("uri", ["uai://project/abc", "uai://user/piano_man", "Bob", "",
+# todo_1419: uai://project/<id> is now a valid reviewer (teams are projects); "uai://project/" alone is not.
+@pytest.mark.parametrize("uri", ["uai://project/", "uai://user/piano_man", "Bob", "",
                                  "uai://session/", "uai://team/"])
 def test_a_reviewer_must_be_a_session_or_team_uri(tree, uri):
     out = tm.ops_reviewer_add("0001", uri)
@@ -203,7 +204,7 @@ def test_plain_cli_refusal_exits_1_and_override_flag_works(tree):
 def test_plain_cli_bad_arguments_exit_2(tree):
     assert _cli(tree, "reviewer", "add", "0001").returncode == 2
     assert _cli(tree, "reviewer", "frobnicate", "0001", BOB).returncode == 2
-    assert _cli(tree, "reviewer", "add", "0001", "uai://project/x").returncode == 2
+    assert _cli(tree, "reviewer", "add", "0001", "uai://user/x").returncode == 2
 
 
 def test_json_cli_add_show_remove(tree):
@@ -290,7 +291,7 @@ def test_set_is_atomic_one_conflict_refuses_the_whole_list(tree):
 
 def test_set_with_an_invalid_uri_writes_nothing(tree):
     tm.ops_reviewer_add("0001", TEAM)
-    out = tm.ops_reviewer_set("0001", [BOB, "uai://project/x"])
+    out = tm.ops_reviewer_set("0001", [BOB, "uai://user/x"])
     assert out["success"] is False and out.get("argument_error")
     assert tm.ops_reviewer_show("0001")["reviewer"] == [TEAM]
 
@@ -323,7 +324,7 @@ def test_check_writes_nothing_even_on_a_corrupt_history(tree):
 
 
 def test_check_rejects_an_invalid_uri(tree):
-    assert tm.ops_reviewer_check("0001", "uai://project/x").get("argument_error")
+    assert tm.ops_reviewer_check("0001", "uai://user/x").get("argument_error")
 
 
 def test_json_set_and_check(tree):

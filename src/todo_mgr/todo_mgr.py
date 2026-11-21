@@ -1331,7 +1331,16 @@ def _unassign_todo(todo_dir: Path, uri: str) -> str:
 # PianoMan, 2026-11-06: "an explicit reviewer field ... so we can assign a reviewer without over-using
 # assignee." Stored like assigned.yml, in its own file, so a reviewer is never mistaken for an assignee.
 REVIEWER_FILE = "reviewer.yml"
-_REVIEWER_PREFIXES = ("uai://session/", "uai://team/")
+# todo_1419: teams are projects, so a project may review too; uai://team/<id> and uai://project/<id>
+# name the same entity.
+_REVIEWER_PREFIXES = ("uai://session/", "uai://team/", "uai://project/")
+
+
+def _entity_key(uri: str) -> str:
+    """One spelling per entity: uai://team/<id> and uai://project/<id> compare equal (todo_1419)."""
+    if uri.startswith("uai://team/"):
+        return "uai://project/" + uri[len("uai://team/"):]
+    return uri
 
 
 def _read_uri_list(path: Path) -> list[str]:
@@ -1358,13 +1367,14 @@ def _valid_reviewer_uri(uri: str) -> bool:
 def _reviewer_conflicts(todo_dir: Path, uri: str, assigned: list[str]) -> list[str]:
     """Why `uri` may not review this todo: [] when it may.
 
-    "assignee": the exact URI is assigned. Exact match only, so a session that is a member of an assigned
+    "assignee": the URI is assigned (uai://team/<id> and uai://project/<id> count as the same entity,
+    todo_1419). Exact otherwise, so a session that is a member of an assigned
     team is not disqualified (there is no membership lookup, and resolving it would bar every member).
     "implementer": a session that moved this todo In_Progress->Reviewing, the same implementer set the
     transition gate's separation-of-duties rule uses (_actors_who_moved).
     """
     reasons = []
-    if uri in assigned:
+    if _entity_key(uri) in {_entity_key(a) for a in assigned}:
         reasons.append("assignee")
     if uri.startswith("uai://session/"):
         if uri[len("uai://session/"):] in _actors_who_moved(todo_dir, "In_Progress", "Reviewing"):
@@ -2664,7 +2674,8 @@ def _bad_reviewer_uri(uris: list[str]) -> dict | None:
     if not bad:
         return None
     return {"success": False, "argument_error": True,
-            "error": f"reviewer must be a uai://session/<id> or uai://team/<id> URI, got {bad[0]!r}"}
+            "error": f"reviewer must be a uai://session/<id>, uai://project/<id> or uai://team/<id> URI, "
+                     f"got {bad[0]!r}"}
 
 
 def _reviewer_gate(todo, uris: list[str], override: str, verb: str) -> bool:
@@ -5684,7 +5695,7 @@ HELP_VERBOSE = """
   {cyan}reviewer{reset} check --id <ref> --uri <uri>
   {cyan}reviewer{reset} show --id <ref>
       Name, replace, remove, preview or list a todo's reviewers (reviewer.yml;
-      distinct from assigned). URIs: uai://session/<id> or uai://team/<id>.
+      distinct from assigned). URIs: uai://session/<id>, uai://project/<id> or uai://team/<id>.
       An assignee or implementer of the work may not review it (separation of
       duties, code REVIEWER_SOD) unless --override gives a reason, which is
       logged to history.log. `check` is a read-only preview; it writes nothing.
@@ -6007,7 +6018,8 @@ is also accepted.
 
 Name a todo's reviewer(s), stored in reviewer.yml beside assigned.yml and
 distinct from assignment. A todo without the file has no reviewer.
-URIs: uai://session/<tracking_id> or uai://team/<id>.
+URIs: uai://session/<tracking_id>, uai://project/<id> or uai://team/<id> (the last two name the
+same entity; teams are projects, todo_1419).
 
   add     one URI; adding an existing reviewer is reported, not duplicated
   set     replace the whole list atomically (no URIs clears it); one bad or
