@@ -274,7 +274,9 @@ class CommentCliTests(unittest.TestCase):
             capture_output=True, text=True, env=env)
         run("create", "Work")
         run("assign", "todo_0001", f"uai://session/{OTHER}")
-        r = run("comment", "todo_0001", "--text", "sending this back")
+        # --wait: this asserts the delivery itself, which since todo_1631 runs in a
+        # background notifier unless the caller asks to wait for it.
+        r = run("comment", "todo_0001", "--text", "sending this back", "--wait")
         out = r.stdout + r.stderr
         self.assertIn("Comment added", out)
         self.assertIn("notified", out)
@@ -301,7 +303,7 @@ class CommentCliTests(unittest.TestCase):
             capture_output=True, text=True, env=env)
         run("create", "Work")
         run("assign", "todo_0001", f"uai://session/{OTHER}")
-        r = run("comment", "todo_0001", "--text", "x")
+        r = run("comment", "todo_0001", "--text", "x", "--wait")   # delivery itself (todo_1631)
         out = r.stdout + r.stderr
         self.assertIn("Comment added", out)
         self.assertIn("notified", out)

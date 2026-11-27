@@ -137,7 +137,7 @@ class NotifyRootIsolation(unittest.TestCase):
         """Non-vacuity. Without this, refusing everything would pass every case."""
         d = self.env.todo(self.env.canonical)
         self.env.reset()
-        r = self.env.run(self.env.canonical, "comment", d.name, "--text", "hello")
+        r = self.env.run(self.env.canonical, "comment", d.name, "--text", "hello", "--wait")   # count the send itself (todo_1631: async by default)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.env.sent(), 1, "the canonical store must still notify")
 
@@ -146,7 +146,7 @@ class NotifyRootIsolation(unittest.TestCase):
         nested = self.env.canonical / "todo_0587_uai_app"
         d = self.env.todo(nested)
         self.env.reset()
-        r = self.env.run(nested, "comment", d.name, "--text", "hello")
+        r = self.env.run(nested, "comment", d.name, "--text", "hello", "--wait")   # count the send itself (todo_1631: async by default)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.env.sent(), 1)
 

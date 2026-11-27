@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -1566,9 +1567,25 @@ def read_history(todo_dir: Path) -> list[dict]:
     return entries
 
 
+# history.log also holds lines that are NOT status changes: comments, notify
+# outcomes, and move records. Status readers counted them as statuses, so a Blocked
+# todo that received a comment restored to "comment", and a comment between
+# In_Progress and Reviewing hid the implementer from the separation-of-duties lock
+# (todo_1631 §0, reproduced on a scratch folder). An explicit PSEUDO set, not an
+# allow-list of STATUS_ORDER: live histories also hold older real statuses
+# (Needs_Derivation, Hold, Working, Needs_Research, Design) and unparseable lines,
+# and those must keep behaving exactly as before (Throughline E1).
+_PSEUDO_STATUSES = frozenset({"comment", "notify", "move"})
+
+
+def _status_entries(hist: list[dict]) -> list[dict]:
+    """history entries that are status changes: everything except the pseudo set."""
+    return [e for e in hist if e.get("status") not in _PSEUDO_STATUSES]
+
+
 def _prior_status_before_blocked(todo_dir) -> "str | None":
     """The most recent non-Blocked status in history.log — the state a Blocked todo restores to (todo_0718)."""
-    for entry in reversed(read_history(todo_dir)):
+    for entry in reversed(_status_entries(read_history(todo_dir))):
         st = entry.get("status")
         if st and st != "Blocked":
             return st
@@ -1585,7 +1602,7 @@ def _actors_who_moved(todo_dir, from_status: str, to_status: str) -> set:
     locks the restorer (over-lock). A SET so multiple cycles all count. Empty/'unknown' sessions are
     excluded — not attributable identities (Prism unknown-collision).
     """
-    hist = read_history(todo_dir)
+    hist = _status_entries(read_history(todo_dir))
     actors = set()
     for i in range(1, len(hist)):
         if hist[i].get("status") == to_status and hist[i - 1].get("status") == from_status:
@@ -2183,7 +2200,7 @@ def _notify_root_ok() -> tuple[bool, str]:
 
 
 def _notify_comment(todo_id: str, recipients: list[str], text: str,
-                    commenter: str, comment_id: str) -> dict:
+                    commenter: str, comment_id: str, deadline: "float | None" = None) -> dict:
     """Tell each assignee a comment landed on their todo. Never raises.
 
     todo_0738: comments notified nobody, so PianoMan used them to REJECT work and
@@ -2196,7 +2213,11 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
     ai_general. A missing CLI degrades to "not notified" — REPORTED, never
     silent, because a notification that quietly fails is the bug we are fixing.
     """
-    outcome: dict = {"recipients": list(recipients), "sent": [], "failed": []}
+    # `unconfirmed`: the send was still running when it was cut off, or never
+    # started because the overall bound ran out. Its message may well have been
+    # written, so it is neither "sent" nor "failed" (todo_1631 D1.4).
+    outcome: dict = {"recipients": list(recipients), "sent": [], "failed": [],
+                     "unconfirmed": []}
     if not recipients:
         return outcome
     # A fixture store must not be able to message live sessions (todo_0798).
@@ -2217,6 +2238,10 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
             f"(comment {comment_id} — read the full thread with: "
             f"todos-mgr history {todo_id})")
     for to in recipients:
+        if deadline is not None and time.monotonic() >= deadline:
+            outcome["unconfirmed"].append(
+                {"to": to, "error": "not attempted: the notifier's overall time bound ran out"})
+            continue
         try:
             # The commenter is named in the SUBJECT and BODY, not via a sender flag:
             # comms stamps the real calling identity, which is right — a forgeable
@@ -2241,6 +2266,12 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
                 outcome["sent"].append(to)
             else:
                 outcome["failed"].append({"to": to, "error": detail})
+        except subprocess.TimeoutExpired:
+            # A fan-out send nudges each member in turn (~8 s each, todo_1631), so
+            # a big team overruns 30 s AFTER its messages are written. Reporting
+            # that as "failed" told the commenter nobody was told when most were.
+            outcome["unconfirmed"].append(
+                {"to": to, "error": "unconfirmed: the send was still running after 30 s"})
         except Exception as e:  # noqa: BLE001 - a failed notify must not lose the comment
             outcome["failed"].append({"to": to, "error": str(e)[:200]})
     return outcome
@@ -2282,8 +2313,105 @@ def _parse_send_result(proc) -> tuple[bool, str]:
     return False, "send gave no delivery detail, so nobody can be confirmed notified"
 
 
+_COMMENT_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+_COMMENT_PREFIX_RE = re.compile(r"^\[([0-9a-f]+)\|([^\]]*)\] ?(.*)$", re.S)
+_NOTIFY_PREFIX_RE = re.compile(r"^\[([0-9a-f]+)\] (\{.*\})$", re.S)
+# Per recipient, 30 s for the send, plus slack for start-up. Also the point after
+# which a pending notification with no outcome reads "unconfirmed" (C2).
+NOTIFY_SEND_TIMEOUT_S = 30
+NOTIFY_BOUND_SLACK_S = 10
+
+
+def _notify_bound_s(n_recipients: int) -> int:
+    return n_recipients * NOTIFY_SEND_TIMEOUT_S + NOTIFY_BOUND_SLACK_S
+
+
+def _parse_comment_note(note: str) -> "tuple[str, str, str] | None":
+    """(comment_id, parent_id, text) from a comment line's note, or None."""
+    m = _COMMENT_PREFIX_RE.match(note or "")
+    return (m.group(1), m.group(2), m.group(3)) if m else None
+
+
+def _notify_note(cid: str, record: dict) -> str:
+    """One history line for a notify record: `[cid] {json}`.
+
+    json.dumps escapes newlines, and an error string from stderr can contain them;
+    collapse any that survive anyway so the record can never split (Relay, r2)."""
+    return "[{}] {}".format(cid, " ".join(json.dumps(record, ensure_ascii=False).splitlines()))
+
+
+def _notify_records(hist: list[dict], cid: str) -> list[dict]:
+    """Every notify record for one comment, oldest first."""
+    out = []
+    for e in hist:
+        if e.get("status") != "notify":
+            continue
+        m = _NOTIFY_PREFIX_RE.match(e.get("note") or "")
+        if not m or m.group(1) != cid:
+            continue
+        try:
+            rec = json.loads(m.group(2))
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def comment_notify_state(hist: list[dict], cid: str, now: "float | None" = None) -> dict:
+    """Where one comment's notification stands: none | pending | done | unconfirmed.
+
+    `unconfirmed` is a pending record whose bound has passed with no outcome: the
+    notifier was killed or never ran. Without it, a dead child would leave
+    "notifying..." showing for ever (Throughline C2, Relay M4)."""
+    recs = _notify_records(hist, cid)
+    done = [r for r in recs if r.get("state") == "done"]
+    if done:
+        return done[-1]
+    pending = [r for r in recs if r.get("state") == "pending"]
+    if not pending:
+        return {"state": "none"}
+    p = pending[-1]
+    now = time.time() if now is None else now
+    started = float(p.get("started_epoch") or 0)
+    bound = int(p.get("bound_s") or 0)
+    if started and now >= started + bound:
+        return {**p, "state": "unconfirmed",
+                "detail": f"no result after {bound} s"}
+    return p
+
+
+def _spawn_notify_child(todo_name: str, cid: str) -> None:
+    """Start the detached notifier for one comment (todo_1631 D1.3).
+
+    Its own session, stdin from /dev/null, every other fd closed, output to a log.
+    The ENVIRONMENT is inherited on purpose: _notify_env keeps a real session's own
+    AI_TRACKING_ID as the sender, and a cleared environment would change the sender
+    or fail SenderUnresolved. --root is explicit because the fixture guard keys on
+    CURRENT_ROOT, which --root sets without TODO_ROOT."""
+    log_dir = _AI_ROOT / "ai_general" / "logs"
+    out = (log_dir / "todo_mgr_notify.log").open("a") if log_dir.is_dir() else subprocess.DEVNULL
+    env = dict(os.environ)
+    pylib = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(x for x in (pylib, env.get("PYTHONPATH", "")) if x)
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--root", str(CURRENT_ROOT),
+             "notify-comment", todo_name, cid],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            close_fds=True, start_new_session=True, env=env,
+        )
+    finally:
+        if out is not subprocess.DEVNULL:
+            out.close()
+
+
+# Tests replace this; nothing in a test may spawn a real notifier (team Rule 11).
+_SPAWN_NOTIFIER: Callable[[str, str], None] = _spawn_notify_child
+
+
 def ops_comment(identifier: str, text: str, session: str = "",
-                reply_to: str = "") -> dict:
+                reply_to: str = "", comment_id: str = "", wait: bool = False) -> dict:
     """Append a free-text comment to a todo (optionally as a reply).
 
     Comments live in the append-only history.log under the pseudo-status
@@ -2293,30 +2421,116 @@ def ops_comment(identifier: str, text: str, session: str = "",
     is prefixed with `[<comment_id>|<parent_id>] ` — parent_id empty for a
     top-level comment. Old comments with no prefix read as top-level. Newlines
     are collapsed to keep the one-line-per-entry log parseable.
+
+    `comment_id` (todo_1631) makes a retry safe: the same id with the same text,
+    parent and author is a duplicate and appends nothing; the same id for a
+    different comment is refused. The reply comes back once the comment is saved;
+    the assignees are notified by a detached child, whose outcome is recorded as a
+    `notify` history line. `wait=True` notifies before returning, as before.
     """
     text = " ".join((text or "").split())
     if not text:
         return {"success": False, "error": "empty comment"}
+    comment_id = (comment_id or "").strip()
+    if comment_id and not _COMMENT_ID_RE.match(comment_id):
+        return {"success": False,
+                "error": f"invalid comment id {comment_id!r}: expected 8 lowercase hex characters"}
     todos = load_todos(include_completed=True)
     refs = build_reference_map(todos)
     try:
         path = resolve_target(identifier, todos, refs)
     except ValueError as e:
         return {"success": False, "error": str(e)}
-    cid = uuid.uuid4().hex[:8]
+    cid = comment_id or uuid.uuid4().hex[:8]
     parent = " ".join((reply_to or "").split())
     note = "[{}|{}] {}".format(cid, parent, text)
-    append_history(path, "comment", session=session, note=note)
+    actor = session or current_session()
+    # The duplicate lookup and the append hold the todo's existing notes lock
+    # (todo_1631 C1, Keystone: no new lock), so two retries racing with the same
+    # id cannot both append. This widens that lock's use to comment appends.
+    with notes_lock(path):
+        for e in read_history(path):
+            if e.get("status") != "comment":
+                continue
+            parsed = _parse_comment_note(e.get("note", ""))
+            if not parsed or parsed[0] != cid:
+                continue
+            if parsed[1] == parent and parsed[2] == text and e.get("session") == actor:
+                return {"success": True, "todo_id": path.name, "comment_id": cid,
+                        "duplicate": True,
+                        "notify": comment_notify_state(read_history(path), cid)}
+            return {"success": False,
+                    "error": f"comment id {cid} is already used for a different comment on {path.name}"}
+        append_history(path, "comment", session=actor, note=note)
     # Notify the assignee(s). Done HERE, in the single authoritative writer, so
     # the CLI, the workflow MCP and the UAI app all inherit it — a per-caller
     # hook is how half the callers end up silently not notifying (todo_0740's
     # lesson). The comment is already recorded above: a notification failure must
     # never lose the comment, only be reported. (todo_0738)
-    actor = session or current_session()
-    notify = _notify_comment(path.name, _comment_recipients(todos.get(path), actor),
-                             text, actor, cid)
-    return {"success": True, "todo_id": path.name, "comment_id": cid,
-            "notify": notify}
+    recipients = _comment_recipients(todos.get(path), actor)
+    root_ok, _why = _notify_root_ok()
+    if wait or not recipients or not root_ok:
+        notify = _notify_comment(path.name, recipients, text, actor, cid)
+        if recipients:
+            _record_notify(path, cid, {"state": "done", **notify})
+        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify}
+    # Answer now; the nudges take ~8 s per idle recipient, one after another
+    # (todo_1631), which held this reply for 22-65 s and made the app kill a
+    # comment it had already saved.
+    pending = {"state": "pending", "recipients": recipients, "started_at": now_local_iso(),
+               "started_epoch": time.time(), "bound_s": _notify_bound_s(len(recipients))}
+    _record_notify(path, cid, pending)
+    try:
+        _SPAWN_NOTIFIER(path.name, cid)
+    except Exception as e:  # noqa: BLE001 - a notifier that cannot start is reported, not raised
+        notify = {"recipients": recipients, "sent": [], "unconfirmed": [],
+                  "failed": [{"to": r, "error": f"notifier could not start: {e}"[:200]}
+                             for r in recipients]}
+        _record_notify(path, cid, {"state": "done", **notify})
+        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify}
+    return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": pending}
+
+
+def _record_notify(path: Path, cid: str, record: dict) -> None:
+    """Append one notify record under the todo's notes lock."""
+    with notes_lock(path):
+        append_history(path, "notify", session=NOTIFY_SENDER, note=_notify_note(cid, record))
+
+
+def ops_notify_comment(identifier: str, cid: str) -> dict:
+    """The detached notifier's work for one comment (todo_1631 D1.3).
+
+    Idempotent: a comment that already has a `done` record is left alone, so a
+    duplicate comment or a re-spawn never notifies twice. The fixture guard is
+    checked again here (by _notify_comment), not only by the parent."""
+    if not _COMMENT_ID_RE.match(cid or ""):
+        return {"success": False, "error": f"invalid comment id {cid!r}"}
+    todos = load_todos(include_completed=True)
+    refs = build_reference_map(todos)
+    try:
+        path = resolve_target(identifier, todos, refs)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    hist = read_history(path)
+    if comment_notify_state(hist, cid).get("state") == "done":
+        return {"success": True, "todo_id": path.name, "skipped": "already notified"}
+    comment = next((e for e in hist if e.get("status") == "comment"
+                    and (_parse_comment_note(e.get("note", "")) or ("",))[0] == cid), None)
+    if comment is None:
+        return {"success": False, "error": f"no comment {cid} on {path.name}"}
+    text = _parse_comment_note(comment["note"])[2]
+    pend = [r for r in _notify_records(hist, cid) if r.get("state") == "pending"]
+    recipients = (pend[-1].get("recipients") if pend else None) or \
+        _comment_recipients(todos.get(path), comment.get("session", ""))
+    deadline = time.monotonic() + _notify_bound_s(len(recipients))
+    notify = _notify_comment(path.name, recipients, text, comment.get("session", ""), cid,
+                             deadline=deadline)
+    with notes_lock(path):
+        if comment_notify_state(read_history(path), cid).get("state") == "done":
+            return {"success": True, "todo_id": path.name, "skipped": "already notified"}
+        append_history(path, "notify", session=NOTIFY_SENDER,
+                       note=_notify_note(cid, {"state": "done", **notify}))
+    return {"success": True, "todo_id": path.name, "notify": notify}
 
 
 # === Operations Layer ===
@@ -3889,24 +4103,73 @@ def cmd_history(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path])
     lines = [c(f"History — {result['todo_id']}", Colors.BOLD)]
     for e in entries:
         status = colored_status(e["status"]) if e["status"] in STATUS_COLORS else e["status"]
+        note = e["note"]
+        if e["status"] == "notify":
+            note = _describe_notify(entries, note)
         lines.append(f"  {c(e['ts'], Colors.DIM)}  {status}  "
-                     f"{c(e['session'], Colors.CYAN)}  {e['note']}")
+                     f"{c(e['session'], Colors.CYAN)}  {note}")
     return "\n".join(lines)
 
 
+_COMMENT_USAGE = ("Usage: comment <ref> --text <comment> [--session <who>] "
+                  "[--reply-to <comment_id>] [--comment-id <8 hex>] [--wait]")
+
+
+def _describe_notify(entries: list[dict], note: str) -> str:
+    """A notify line in words, with a pending one past its bound shown as
+    "unconfirmed (no result after N s)" (todo_1631 C2)."""
+    m = _NOTIFY_PREFIX_RE.match(note or "")
+    if not m:
+        return note
+    cid = m.group(1)
+    try:
+        rec = json.loads(m.group(2))
+    except ValueError:
+        return note
+    if rec.get("state") == "pending":
+        st = comment_notify_state(entries, cid)
+        if st.get("state") == "unconfirmed":
+            return f"[{cid}] unconfirmed ({st.get('detail')})"
+        if st.get("state") == "done":
+            return f"[{cid}] notifying {len(rec.get('recipients') or [])} (finished below)"
+        return f"[{cid}] notifying {len(rec.get('recipients') or [])}: {', '.join(rec.get('recipients') or [])}"
+    parts = []
+    if rec.get("sent"):
+        parts.append("notified " + ", ".join(rec["sent"]))
+    for f in rec.get("failed") or []:
+        parts.append(f"NOT notified {f.get('to')} ({f.get('error')})")
+    for f in rec.get("unconfirmed") or []:
+        parts.append(f"unconfirmed {f.get('to')} ({f.get('error')})")
+    return f"[{cid}] " + ("; ".join(parts) or "nobody to notify")
+
+
+def cmd_notify_comment(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
+    """notify-comment <ref> <comment_id>  — the detached notifier (internal; todo_1631)."""
+    if len(args) != 2:
+        return bad_args("Usage: notify-comment <ref> <comment_id>")
+    result = ops_notify_comment(args[0], args[1])
+    if not result["success"]:
+        return ops_failed(result)
+    return result.get("skipped") or "notified"
+
+
 def cmd_comment(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
-    """comment <ref> --text <comment> [--session <who>] [--reply-to <comment_id>]
+    """comment <ref> --text <comment> [--session <who>] [--reply-to <comment_id>] [--comment-id <id>] [--wait]
 
     Add a comment to a todo. Appended to history.log (status 'comment'); does NOT
     change the todo's status. --reply-to nests it under an existing comment.
-    Reads the comment from stdin when --text is omitted.
+    Reads the comment from stdin when --text is omitted. --comment-id makes a
+    retry safe (todo_1631). The assignees are notified in the background unless
+    --wait is given.
     """
     if not args:
-        return bad_args("Usage: comment <ref> --text <comment> [--session <who>] [--reply-to <comment_id>]")
+        return bad_args(_COMMENT_USAGE)
     ref = args[0]
     text = ""
     session = ""
     reply_to = ""
+    comment_id = ""
+    wait = False
     i = 1
     while i < len(args):
         if args[i] == "--text" and i + 1 < len(args):
@@ -3915,14 +4178,34 @@ def cmd_comment(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path])
             session = args[i + 1]; i += 2
         elif args[i] == "--reply-to" and i + 1 < len(args):
             reply_to = args[i + 1]; i += 2
+        elif args[i] == "--comment-id" and i + 1 < len(args):
+            comment_id = args[i + 1]; i += 2
+        elif args[i] == "--wait":
+            wait = True; i += 1
         else:
-            i += 1
+            # Refuse rather than skip: a mistyped flag used to vanish silently,
+            # the same class of defect create refuses for (todo_0740, todo_1631).
+            return bad_args(f"Error: unexpected argument {args[i]!r} — nothing was added. "
+                            + _COMMENT_USAGE)
     if not text and not sys.stdin.isatty():
         text = sys.stdin.read()
-    result = ops_comment(ref, text, session, reply_to)
+    result = ops_comment(ref, text, session, reply_to, comment_id=comment_id, wait=wait)
     if not result["success"]:
         return ops_failed(result)
+    if result.get("duplicate"):
+        return c(f"Comment {result['comment_id']} is already on {result['todo_id']}; "
+                 "not added again.", Colors.GREEN)
     lines = [c(f"Comment added to {result['todo_id']} ({result['comment_id']})", Colors.GREEN)]
+    n = result.get("notify") or {}
+    if n.get("state") == "pending":
+        who = ", ".join(n.get("recipients") or [])
+        lines.append(c(f"  → notifying {len(n.get('recipients') or [])} recipient(s) in the "
+                       f"background: {who} (todos-mgr history {result['todo_id']} shows the outcome)",
+                       Colors.DIM))
+        return "\n".join(lines)
+    if n.get("unconfirmed"):
+        for f in n["unconfirmed"]:
+            lines.append(c(f"  ? unconfirmed: {f['to']} — {f['error']}", Colors.DIM))
     # Say WHO was told, every time. The defect this fixes is a comment that looks
     # delivered and reaches nobody, so "added" on its own is exactly the reassuring
     # half-truth to avoid: a rejection nobody was told about must not read as done.
@@ -6182,6 +6465,7 @@ def run_command(line: str, interactive: bool = True) -> str | None:
         "create-light": lambda: cmd_create_light(args, todos, refs),
         "history": lambda: cmd_history(args, todos, refs),
         "comment": lambda: cmd_comment(args, todos, refs),
+        "notify-comment": lambda: cmd_notify_comment(args, todos, refs),
         "migrate": lambda: cmd_migrate(args, todos, refs),
         "set-notes": lambda: cmd_set_notes(args, todos, refs),
         "help": lambda: cmd_help(args),
