@@ -2422,8 +2422,11 @@ def ops_comment(identifier: str, text: str, session: str = "",
     ops_history surface them alongside the status trail. To support NESTED,
     repliable comment threads without breaking the 4-field log format, the note
     is prefixed with `[<comment_id>|<parent_id>] ` — parent_id empty for a
-    top-level comment. Old comments with no prefix read as top-level. Newlines
-    are collapsed to keep the one-line-per-entry log parseable.
+    top-level comment. Old comments with no prefix read as top-level. Line breaks
+    and blank lines are kept (todo_1663): append_history escapes them so the entry
+    stays one physical line (todo_0821). Only the ends are trimmed, and CRLF/CR
+    become LF, BEFORE the duplicate-id comparison below, so a retry of the same
+    multi-line comment still matches.
 
     `comment_id` (todo_1631) makes a retry safe: the same id with the same text,
     parent and author is a duplicate and appends nothing; the same id for a
@@ -2431,7 +2434,7 @@ def ops_comment(identifier: str, text: str, session: str = "",
     the assignees are notified by a detached child, whose outcome is recorded as a
     `notify` history line. `wait=True` notifies before returning, as before.
     """
-    text = " ".join((text or "").split())
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return {"success": False, "error": "empty comment"}
     comment_id = (comment_id or "").strip()
