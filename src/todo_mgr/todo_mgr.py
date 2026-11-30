@@ -1575,7 +1575,10 @@ def read_history(todo_dir: Path) -> list[dict]:
 # allow-list of STATUS_ORDER: live histories also hold older real statuses
 # (Needs_Derivation, Hold, Working, Needs_Research, Design) and unparseable lines,
 # and those must keep behaving exactly as before (Throughline E1).
-_PSEUDO_STATUSES = frozenset({"comment", "notify", "move"})
+# todo_1666 adds "assign" and "reviewer": owner and reviewer changes are events, not statuses.
+# Pseudo kinds are always lowercase; real statuses start with a capital. The app's history
+# reader (todo-updates.ts, todo_1666 app half) relies on that, so keep any new kind lowercase.
+_PSEUDO_STATUSES = frozenset({"comment", "notify", "move", "assign", "reviewer"})
 
 
 def _status_entries(hist: list[dict]) -> list[dict]:
@@ -2801,6 +2804,8 @@ def ops_assign(identifier: str, uri: str) -> dict:
         msg = _assign_todo(path, uri)
         already = "Already assigned" in msg
         result = {"success": True, "todo_id": todo.name, "uri": uri, "message": msg, "already_assigned": already}
+        if not already:   # todo_1666: an owner change is recorded like a status change
+            result["history"] = append_history(path, "assign", note=f"+ {uri}")
         if uri in todo.reviewer:   # todo_1421: allowed (existing verb), but the conflict is made visible
             result["warning"] = (f"{uri} is also a reviewer of this todo; a reviewer should not be an "
                                  f"assignee (separation of duties)")
@@ -2820,7 +2825,10 @@ def ops_unassign(identifier: str, uri: str) -> dict:
             return {"success": False, "error": f"Todo not found: {identifier}"}
         msg = _unassign_todo(path, uri)
         not_assigned = "Not assigned" in msg
-        return {"success": True, "todo_id": todo.name, "uri": uri, "message": msg, "not_assigned": not_assigned}
+        result = {"success": True, "todo_id": todo.name, "uri": uri, "message": msg, "not_assigned": not_assigned}
+        if not not_assigned:   # todo_1666
+            result["history"] = append_history(path, "assign", note=f"- {uri}")
+        return result
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
@@ -2946,8 +2954,10 @@ def ops_reviewer_add(identifier: str, uri: str, override: str = "") -> dict:
         return {**_audit_refusal(todo, e), "uri": uri}
     reviewers = todo.reviewer + [uri]
     _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
+    logged = append_history(todo.path, "reviewer", note=f"+ {uri}")   # todo_1666
     return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": reviewers,
-            "already_reviewer": False, "overridden": overridden, "message": f"Reviewer added: {uri}"}
+            "already_reviewer": False, "overridden": overridden, "history": logged,
+            "message": f"Reviewer added: {uri}"}
 
 
 def ops_reviewer_set(identifier: str, uris: list[str], override: str = "") -> dict:
@@ -2970,8 +2980,13 @@ def ops_reviewer_set(identifier: str, uris: list[str], override: str = "") -> di
     except ReviewerOverrideAuditError as e:
         return _audit_refusal(todo, e)
     _write_uri_list(todo.path / REVIEWER_FILE, uris)
-    return {"success": True, "todo_id": todo.name, "reviewer": uris, "overridden": overridden,
-            "message": f"Reviewers set: {', '.join(uris) or '(none)'}"}
+    result = {"success": True, "todo_id": todo.name, "reviewer": uris, "overridden": overridden,
+              "message": f"Reviewers set: {', '.join(uris) or '(none)'}"}
+    if uris != list(todo.reviewer):   # todo_1666: record a real change only
+        result["history"] = append_history(
+            todo.path, "reviewer",
+            note=f"= {','.join(uris) or '(none)'} (was {','.join(todo.reviewer) or '(none)'})")
+    return result
 
 
 def _conflicts_read_only(todo, uris: list[str]) -> tuple[dict, str]:
@@ -3032,8 +3047,9 @@ def ops_reviewer_remove(identifier: str, uri: str) -> dict:
                 "not_reviewer": True, "message": f"Not a reviewer: {uri}"}
     reviewers = [r for r in todo.reviewer if r != uri]
     _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
+    logged = append_history(todo.path, "reviewer", note=f"- {uri}")   # todo_1666
     return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": reviewers,
-            "not_reviewer": False, "message": f"Reviewer removed: {uri}"}
+            "not_reviewer": False, "history": logged, "message": f"Reviewer removed: {uri}"}
 
 
 def ops_reviewer_show(identifier: str) -> dict:
@@ -3623,6 +3639,8 @@ def ops_duplicate(identifier: str, new_name: str) -> dict:
                 notes_path.write_text(text)
 
         run_script("set_status", "triaging", str(new_dir), quiet=True)
+        # todo_1666: the bash helper writes no history; the copy's first own line is its Triaging.
+        logged = append_history(new_dir, "Triaging", note=f"duplicated from {path.name}")
 
         # Reload and return
         todos = load_todos()
@@ -3634,6 +3652,7 @@ def ops_duplicate(identifier: str, new_name: str) -> dict:
             "success": True,
             "todo": todo_to_dict(todo, inverse_ref.get(new_dir, "")) if todo else {},
             "message": f"Duplicated: {new_dir.relative_to(CURRENT_ROOT)}",
+            "history": logged,
         }
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         return {"success": False, "error": str(e)}
@@ -3954,6 +3973,14 @@ def cmd_tag(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> 
     return c(f"Tag {action}ed: {result['tag']} on {result['todo_id']}", Colors.GREEN)
 
 
+def _hist_warn(result: dict) -> str:
+    """todo_1666: say so when the change happened but its history line couldn't be written."""
+    if result.get("history") is False:
+        return "\n" + c(f"Warning: the change was made but history.log could not be written for "
+                        f"{result.get('todo_id', 'this todo')}", Colors.YELLOW)
+    return ""
+
+
 def cmd_assign(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
     """Assign a URI to a todo. Usage: assign <ref> <uri>"""
     if len(args) < 2:
@@ -3966,7 +3993,7 @@ def cmd_assign(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) 
     line = c(f"Assigned: {result['uri']} to {result['todo_id']}", Colors.GREEN)
     if result.get("warning"):
         line += "\n" + c(f"Warning: {result['warning']}", Colors.YELLOW)
-    return line
+    return line + _hist_warn(result)
 
 
 def cmd_unassign(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
@@ -3978,7 +4005,7 @@ def cmd_unassign(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
         return ops_failed(result)
     if result.get("not_assigned"):
         return c(f"Not assigned: {result['uri']} on {result['todo_id']}", Colors.YELLOW)
-    return c(f"Unassigned: {result['uri']} from {result['todo_id']}", Colors.GREEN)
+    return c(f"Unassigned: {result['uri']} from {result['todo_id']}", Colors.GREEN) + _hist_warn(result)
 
 
 def cmd_reviewer(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
@@ -4009,7 +4036,7 @@ def cmd_reviewer(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
             return ops_failed(result)
         suffix = " (OVERRIDE logged)" if result.get("overridden") else ""
         return c(f"Reviewers for {result['todo_id']}: {', '.join(result['reviewer']) or '(none)'}{suffix}",
-                 Colors.GREEN)
+                 Colors.GREEN) + _hist_warn(result)
     if action == "check":
         result = ops_reviewer_check(args[1], args[2])
         if not result["success"]:
@@ -4034,13 +4061,13 @@ def cmd_reviewer(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
         if result.get("already_reviewer"):
             return c(f"Already a reviewer: {result['uri']} on {result['todo_id']}", Colors.YELLOW)
         suffix = " (OVERRIDE logged)" if result.get("overridden") else ""
-        return c(f"Reviewer added: {result['uri']} on {result['todo_id']}{suffix}", Colors.GREEN)
+        return c(f"Reviewer added: {result['uri']} on {result['todo_id']}{suffix}", Colors.GREEN) + _hist_warn(result)
     result = ops_reviewer_remove(args[1], args[2])
     if not result["success"]:
         return ops_failed(result)
     if result.get("not_reviewer"):
         return c(f"Not a reviewer: {result['uri']} on {result['todo_id']}", Colors.YELLOW)
-    return c(f"Reviewer removed: {result['uri']} from {result['todo_id']}", Colors.GREEN)
+    return c(f"Reviewer removed: {result['uri']} from {result['todo_id']}", Colors.GREEN) + _hist_warn(result)
 
 
 def cmd_assigned(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
