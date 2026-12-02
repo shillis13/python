@@ -1906,7 +1906,64 @@ def _set_title_heading(content: str, title: str) -> str:
     return f"# {title}\n\n{content.lstrip(chr(10))}"
 
 
+
+# ── todo_1680 Part A: one lock for todo numbers and folder moves ─────────────────────────
+# One file in the todos root, created once and never unlinked (one inode). flock is released by
+# the OS when the process exits; there is no recovery code. Held only for a number scan plus the
+# folder change, so a move can never hide the highest number mid-scan. Approved by Hamilton
+# under PianoMan's file-lock approval (todo_1676); Quire accepted 12-02.
+_TODO_ID_LOCK_NAME = ".todo_id.lock"
+_TODO_ID_LOCK_TIMEOUT_S = 10.0
+
+
+@contextlib.contextmanager
+def _todo_id_lock():
+    """Exclusive todo-number lock; fails with a plain RuntimeError after the timeout."""
+    path = CURRENT_ROOT / _TODO_ID_LOCK_NAME
+    fh = open(path, "a+")
+    try:
+        deadline = time.monotonic() + _TODO_ID_LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"todo number lock busy for {_TODO_ID_LOCK_TIMEOUT_S:g}s ({path}); "
+                        "nothing was created or moved") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        fh.close()
+
+
+def _locked_move(src, dst) -> None:
+    with _todo_id_lock():
+        shutil.move(str(src), str(dst))
+
+
+def _locked_create(impl, name: str, parent_dir: Path, *args):
+    """Run a create path under the lock; remove only the folder it made if it fails."""
+    with _todo_id_lock():
+        num = get_next_todo_number()
+        prefix = f"todo_{num:04d}_"
+        before = {p.name for p in parent_dir.iterdir()} if parent_dir.exists() else set()
+        try:
+            return impl(name, parent_dir, *args)
+        except BaseException:
+            if parent_dir.exists():
+                for p in parent_dir.iterdir():
+                    if p.name.startswith(prefix) and p.name not in before and p.is_dir():
+                        shutil.rmtree(p)
+            raise
+
 def create_lightweight_todo(name: str, parent_dir: Path, summary: str) -> Path:
+    """Locked wrapper (todo_1680): number scan through the folder's creation, one lock."""
+    return _locked_create(_create_lightweight_todo_unlocked, name, parent_dir, summary)
+
+
+def _create_lightweight_todo_unlocked(name: str, parent_dir: Path, summary: str) -> Path:
     """Create a minimal todo dir: summary + Triaging.status. No notes.md/data/.
 
     Mirrors create_todo_from_template's numbering/slug rules so lightweight and
@@ -3335,7 +3392,7 @@ def ops_complete(identifier: str, override: str = "") -> dict:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             dest = completed_dir / f"{todo.path.name}_{ts}"
 
-        shutil.move(str(todo.path), str(dest))
+        _locked_move(str(todo.path), str(dest))
 
         return {"success": True, "todo_id": todo.name, "moved_to": str(dest)}
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
@@ -3358,7 +3415,7 @@ def ops_trash(identifier: str) -> dict:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         dest = trash_dir / f"{todo.path.name}_{ts}"
 
-        shutil.move(str(todo.path), str(dest))
+        _locked_move(str(todo.path), str(dest))
 
         return {"success": True, "todo_id": todo.name, "moved_to": str(dest)}
     except (ValueError, OSError) as e:
@@ -3598,7 +3655,7 @@ def ops_move(identifier: str, new_parent: str) -> dict:
         old_parent = _rel(source.parent) if source.parent != CURRENT_ROOT else "root"
         new_parent = _rel(new_parent_path) if new_parent_path != CURRENT_ROOT else "root"
 
-        shutil.move(str(source), str(dest))
+        _locked_move(str(source), str(dest))
         # history.log moved with the dir; append the move event at the NEW location (append-only).
         append_history(dest, "move", note=f"from {old_parent} to {new_parent}")
         return {
@@ -3624,7 +3681,8 @@ def ops_duplicate(identifier: str, new_name: str) -> dict:
         if new_dir.exists():
             return {"success": False, "error": f"Already exists: {new_dir.name}"}
 
-        shutil.copytree(path, new_dir, symlinks=True)
+        with _todo_id_lock():
+            shutil.copytree(path, new_dir, symlinks=True)
 
         # Update notes.md
         notes_path = new_dir / "notes.md"
@@ -4779,6 +4837,11 @@ def get_next_todo_number() -> int:
 
 
 def create_todo_from_template(name: str, parent_dir: Path) -> Path:
+    """Locked wrapper (todo_1680): number scan through copytree and the notes/status writes."""
+    return _locked_create(_create_todo_from_template_unlocked, name, parent_dir)
+
+
+def _create_todo_from_template_unlocked(name: str, parent_dir: Path) -> Path:
     """Create a new todo directory from template with auto-numbering.
     
     Returns the path to the created todo directory.
@@ -5314,7 +5377,7 @@ def edit_field(todo: Todo, field: str, notes_path: Path,
                         if new_path.exists():
                             return c(f"Title updated but rename skipped: "
                                      f"{new_name} already exists", Colors.YELLOW)
-                        shutil.move(str(todo.path), str(new_path))
+                        _locked_move(str(todo.path), str(new_path))
                         return c(f"Title updated and renamed: "
                                  f"{todo.path.name} -> {new_name}", Colors.GREEN)
 
@@ -5434,7 +5497,7 @@ def edit_child(todo: Todo, todos: dict[Path, Todo],
             dest = todo.path / child_path.name
             if dest.exists():
                 return fail(f"Already exists: {child_path.name}")
-            shutil.move(str(child_path), str(dest))
+            _locked_move(str(child_path), str(dest))
             return c(f"Moved {child_path.name} as child of {todo.name}", Colors.GREEN)
         except ValueError as e:
             return fail(str(e))
@@ -5455,7 +5518,7 @@ def edit_child(todo: Todo, todos: dict[Path, Todo],
             dest = todo.path / child_path.name
             if dest.exists():
                 return fail(f"Already exists: {child_path.name}")
-            shutil.move(str(child_path), str(dest))
+            _locked_move(str(child_path), str(dest))
             return c(f"Moved {child_path.name} as child of {todo.name}", Colors.GREEN)
         except ValueError as e:
             return fail(str(e))
