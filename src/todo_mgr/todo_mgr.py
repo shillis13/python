@@ -1907,35 +1907,52 @@ def _set_title_heading(content: str, title: str) -> str:
 
 
 
-# ── todo_1680 Part A: one lock for todo numbers and folder moves ─────────────────────────
-# One file in the todos root, created once and never unlinked (one inode). flock is released by
-# the OS when the process exits; there is no recovery code. Held only for a number scan plus the
-# folder change, so a move can never hide the highest number mid-scan. Approved by Hamilton
-# under PianoMan's file-lock approval (todo_1676); Quire accepted 12-02.
-_TODO_ID_LOCK_NAME = ".todo_id.lock"
+# ── todo_1680 Part A, now on lib_id_alloc (todo_1693) ─────────────────────────────────────
+# The todo number lock and scan live in ai_general/scripts/utils/lib_id_alloc.py, the one
+# allocator for sequential IDs. It uses the same lock file as Part A (<todos root>/.todo_id.lock),
+# so an older todo_mgr and this one still exclude each other. The lock is re-entrant per thread.
+# A missing library refuses to create or move: there is no unlocked fallback. Approved under
+# PianoMan's file-lock approval (todo_1676); design reviewed by Throughline (todo_1693).
 _TODO_ID_LOCK_TIMEOUT_S = 10.0
+_ID_ALLOC = None
+
+
+def _id_alloc():
+    """lib_id_alloc, loaded by path from the AI_ROOT install (todo_mgr lives in another repo)."""
+    global _ID_ALLOC
+    if _ID_ALLOC is None:
+        import importlib.util
+        path = _AI_ROOT / "ai_general" / "scripts" / "utils" / "lib_id_alloc.py"
+        if not path.is_file():
+            raise RuntimeError(f"the ID allocator library is missing at {path}; "
+                               "nothing was created or moved (todo_1693)")
+        # A private module name, so another module called lib_id_alloc can never stand in for it.
+        # Registered only while it loads (dataclasses look the module up) and kept only if it
+        # loaded completely (Throughline F1).
+        name = "_todo_mgr_lib_id_alloc"
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        _ID_ALLOC = mod
+    return _ID_ALLOC
+
+
+def _todo_id_type():
+    """todo_NNNN_*: folders only, the whole tree (completed/ and trash/ included), todo_1447 boundaries."""
+    return _id_alloc().IdType(name="todo", prefix="todo_",
+                              include=lambda item, _root: _in_todo_hierarchy(item))
 
 
 @contextlib.contextmanager
 def _todo_id_lock():
-    """Exclusive todo-number lock; fails with a plain RuntimeError after the timeout."""
-    path = CURRENT_ROOT / _TODO_ID_LOCK_NAME
-    fh = open(path, "a+")
-    try:
-        deadline = time.monotonic() + _TODO_ID_LOCK_TIMEOUT_S
-        while True:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(
-                        f"todo number lock busy for {_TODO_ID_LOCK_TIMEOUT_S:g}s ({path}); "
-                        "nothing was created or moved") from None
-                time.sleep(0.05)
+    """Exclusive todo-number lock; raises a RuntimeError (IdLockBusy) after the timeout."""
+    with _id_alloc().id_lock(_todo_id_type(), CURRENT_ROOT, timeout=_TODO_ID_LOCK_TIMEOUT_S):
         yield
-    finally:
-        fh.close()
 
 
 def _locked_move(src, dst) -> None:
@@ -1944,19 +1961,10 @@ def _locked_move(src, dst) -> None:
 
 
 def _locked_create(impl, name: str, parent_dir: Path, *args):
-    """Run a create path under the lock; remove only the folder it made if it fails."""
-    with _todo_id_lock():
-        num = get_next_todo_number()
-        prefix = f"todo_{num:04d}_"
-        before = {p.name for p in parent_dir.iterdir()} if parent_dir.exists() else set()
-        try:
-            return impl(name, parent_dir, *args)
-        except BaseException:
-            if parent_dir.exists():
-                for p in parent_dir.iterdir():
-                    if p.name.startswith(prefix) and p.name not in before and p.is_dir():
-                        shutil.rmtree(p)
-            raise
+    """Run a create path under the lock; remove only what it made for its number if it fails."""
+    return _id_alloc().allocate(_todo_id_type(), CURRENT_ROOT,
+                                lambda _n: impl(name, parent_dir, *args),
+                                where=parent_dir, timeout=_TODO_ID_LOCK_TIMEOUT_S)
 
 def create_lightweight_todo(name: str, parent_dir: Path, summary: str) -> Path:
     """Locked wrapper (todo_1680): number scan through the folder's creation, one lock."""
@@ -4818,22 +4826,13 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
 
 
 def get_next_todo_number() -> int:
-    """Get the next available todo number by scanning all directories."""
-    max_num = 0
-    
-    # Scan all directories (active, completed, trash) for todo_NNNN_* pattern
-    for scan_dir in [CURRENT_ROOT, CURRENT_ROOT / "completed", CURRENT_ROOT / "trash"]:
-        if not scan_dir.exists():
-            continue
-        for item in scan_dir.rglob("todo_*"):
-            # todo_1447: folders past a hierarchy boundary never affect numbering.
-            if item.is_dir() and _in_todo_hierarchy(item):
-                match = re.match(r"todo_(\d{4})_", item.name)
-                if match:
-                    num = int(match.group(1))
-                    max_num = max(max_num, num)
-    
-    return max_num + 1
+    """The next free todo number: lib_id_alloc's scan, under the todo lock (todo_1693)."""
+    if not CURRENT_ROOT.is_dir():
+        return 1
+    ida = _id_alloc()
+    t = _todo_id_type()
+    with ida.id_lock(t, CURRENT_ROOT, timeout=_TODO_ID_LOCK_TIMEOUT_S):
+        return ida.next_number(t, CURRENT_ROOT)
 
 
 def create_todo_from_template(name: str, parent_dir: Path) -> Path:
