@@ -2326,7 +2326,10 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
                 [sys.executable, str(cli), "send", "--to", to,
                  "--subject", f"Comment on {todo_id} from {who}",
                  "--urgency", "prompt", "--content", body,
-                 "--reply-to", "none", "--format", "json"],
+                 "--reply-to", "none", "--format", "json",
+                 # todo_1716: without --wait, send returns once stored
+                 # (delivery "pending"); _parse_send_result needs the outcome.
+                 "--wait"],
                 capture_output=True, text=True, timeout=30, env=_notify_env(who),
             )
             ok, detail = _parse_send_result(proc)
