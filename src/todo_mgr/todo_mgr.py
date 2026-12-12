@@ -231,6 +231,9 @@ def c(text: str, *codes: str) -> str:
 #   0  success — including a filtered listing that legitimately matches nothing
 #   1  the operation failed, or a target named explicitly does not exist
 #   2  usage error — missing or malformed arguments
+#   3  set-notes --expect-sha256 refused: notes.md changed on disk or is gone, and
+#      nothing was written (todo_1777), so a caller can keep its draft without
+#      parsing stderr. An unreadable notes.md is 1, not 3. See README.md.
 _EXIT_CODE = 0
 
 
@@ -4697,6 +4700,11 @@ def cmd_migrate(args: list[str], todos: dict[Path, Todo],
 # of that edit, so a concurrent agent write blocks until the human is done — which
 # is the correct trade, but it CAN block for a long time.
 NOTES_CONFLICT = "conflict"
+# set-notes' exit code for NOTES_CONFLICT, distinct from 1 (other failures) and 2
+# (bad arguments). The UAI app keys on it (todo_1777, for todo_1707/todo_1730).
+NOTES_CONFLICT_EXIT = 3
+# notes.md is there but could not be read under the lock: a failure (exit 1), not a conflict.
+NOTES_READ_ERROR = "read_error"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # flock is per open-file-description, so a second os.open in the SAME process
@@ -4821,7 +4829,20 @@ def write_notes_cas(todo_path: Path, content: str, expect: str | None) -> dict:
         content += "\n"
     with notes_lock(todo_path):
         if expect is not None:
-            current = notes_sha256(notes_path)
+            # Not notes_sha256(): it maps EVERY OSError to "" (missing), and an unreadable
+            # file is not a moved one. Only a missing file counts as ""; with an expected
+            # hash that is the conflict, since the revision the caller read is gone (todo_1777).
+            try:
+                current = hashlib.sha256(notes_path.read_bytes()).hexdigest()
+            except FileNotFoundError:
+                current = ""
+            except OSError as e:
+                return {
+                    "success": False,
+                    "code": NOTES_READ_ERROR,
+                    "error": ("notes.md could not be read (%s: %s) - nothing was written"
+                              % (type(e).__name__, e)),
+                }
             if current != expect:
                 return {
                     "success": False,
@@ -4848,6 +4869,10 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
     """Replace a todo's whole notes.md.
 
     Usage: set-notes <ref> [--content <text>] [--expect-sha256 <hex>]
+
+    Exits 0 written, 1 other failure (an unreadable notes.md included), 2 bad
+    arguments, 3 (NOTES_CONFLICT_EXIT) when --expect-sha256 no longer matches,
+    a missing notes.md included, and nothing was written. See README.md.
 
     Without --content, the new body is read from stdin. This routes ALL notes
     writes through todo_mgr (the data authority) so the UI/scripts never write
@@ -4892,7 +4917,9 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
         # A conflict is a DISTINCT failure, not a generic error: the app keeps the
         # user's draft on screen and tells them to reload, which it cannot do if
         # this is indistinguishable from "todo not found".
-        return fail("%s: %s" % (result.get("code", "error"), result["error"]))
+        code = result.get("code", "error")
+        return fail("%s: %s" % (code, result["error"]),
+                    NOTES_CONFLICT_EXIT if code == NOTES_CONFLICT else 1)
     return c(f"notes.md replaced ({result['bytes']} bytes) for {path.name} "
              f"[{result['revision'][:12]}]", Colors.GREEN)
 
@@ -6526,6 +6553,23 @@ To put a todo in a project, assign it: assign <ref> uai://project/<id>
     create fix_login_bug
     create api_refactor --status ready --tags api,backend
     create subtask --parent IP2 --flags needs_testing
+""",
+    "set-notes": """
+{bold}set-notes{reset} <ref> [--content <text>] [--expect-sha256 <hex>]
+
+Replace a todo's whole notes.md. Without --content the new text is read from stdin.
+With --expect-sha256 the write happens only if notes.md still has that sha256.
+
+{bold}Exit codes:{reset}
+    0  written
+    1  any other failure, e.g. the todo does not exist or notes.md can't be read
+    2  bad arguments, including a malformed --expect-sha256
+    3  --expect-sha256 did not match: notes.md changed on disk or is gone,
+       nothing was written
+
+{bold}Examples:{reset}
+    set-notes 1777 --content "$TEXT" --expect-sha256 $REV
+    cat notes.md | set-notes 1777
 """,
 }
 
