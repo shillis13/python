@@ -87,6 +87,28 @@ def get_template_dirs() -> list[Path]:
         CURRENT_ROOT / "template_todo_item",
     ]
 
+
+def template_guidance() -> dict | None:
+    """The notes template as create-time guidance (todo_1451, Hamilton's option b).
+
+    The one template (_todo_item_template/notes.md) is the single source: its section headings and
+    their one-line hints are returned to whoever creates a todo, and are never copied into the new
+    notes.md. Returns None when that file is absent; legacy template folders are never a source
+    (create may still copy their non-notes files). A read error (unreadable, not UTF-8) raises, and
+    callers that only want optional guidance treat it as a warning.
+    """
+    notes = CURRENT_ROOT / "_todo_item_template" / "notes.md"
+    if not notes.is_file():
+        return None
+    sections = []
+    for m in re.finditer(r"^(#{2,3}) (.+?)[ \t]*$((?:\n(?!#{1,3} ).*)*)", notes.read_text(), flags=re.M):
+        heading = m.group(2)
+        if m.group(1) == "##" and heading.lower() == "contents":
+            continue
+        hint = re.search(r"<!--(.*?)-->", m.group(3), flags=re.S)
+        sections.append({"heading": heading, "hint": " ".join(hint.group(1).split()) if hint else ""})
+    return {"template": str(notes), "sections": sections}
+
 STATUS_ORDER = [
     ("Triaging", "TR"),
     ("Needs_Research", "NR"),
@@ -3350,12 +3372,22 @@ def ops_create(
         inverse_ref = {p: r for r, p in refs.items()}
         todo = todos.get(new_path)
 
-        return {
+        out = {
             "success": True,
             "todo": todo_to_dict(todo, inverse_ref.get(new_path, "")) if todo else {},
             "message": f"Created: {new_path.name}",
             "verification": verification,
         }
+        # todo_1451: an added key only. Guidance is optional and the todo already exists, so a
+        # broken template never turns this create into a failure (a retry would duplicate it).
+        try:
+            guidance = template_guidance()
+        except (OSError, UnicodeError) as e:
+            out["guidance_warning"] = f"notes template unreadable, no guidance: {e}"
+        else:
+            if guidance is not None:
+                out["guidance"] = guidance
+        return out
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         return {"success": False, "error": str(e)}
 
@@ -5031,49 +5063,26 @@ def _create_todo_from_template_unlocked(name: str, parent_dir: Path) -> Path:
         (target_dir / "data").mkdir()
         (target_dir / "Triaging.status").touch()
         
-        # Create basic notes.md (subtab convention — fields are engine-owned:
-        # title/created/status/tags/owner live in origin.yml, <Status>.status,
-        # *.tag, assigned.yml — never repeated in notes bodies).
-        notes_content = """## Contents
-
-### Summary
-
-### What Success Looks Like
-
-### Approach
-
-### Requirements
-
-### Dependencies
-"""
-        (target_dir / "notes.md").write_text(_set_title_heading(notes_content, capped_title))
     else:
-        # Copy from template
-        shutil.copytree(template_dir, target_dir, symlinks=True)
+        # Copy from template: any non-notes files it holds arrive as before (todo_1680/1693 lock
+        # unchanged). The root notes.md is NOT copied (guidance only, todo_1451): it is created
+        # fresh below, so a symlinked template notes.md can never be cloned and then followed.
+        _tpl_root = template_dir
+        shutil.copytree(template_dir, target_dir, symlinks=True,
+                        ignore=lambda d, names: ["notes.md"] if Path(d) == _tpl_root else [])
 
         # Remove stale scripts symlink if copied from template
         scripts_link = target_dir / "scripts"
         if scripts_link.is_symlink() or scripts_link.exists():
             scripts_link.unlink()
 
-        # Update notes.md
-        notes_path = target_dir / "notes.md"
-        if notes_path.exists():
-            # The title is stored verbatim: no "_"->space, no .title() recasing
-            # (todo_1450). Only the directory slug is sanitised.
-            display_name = capped_title
-            today = datetime.now().strftime("%Y-%m-%d")
-            
-            content = notes_path.read_text()
-            content = content.replace("__TODO_NAME__", display_name)
-            content = content.replace("__TASK_NAME__", display_name)
-            content = content.replace("__DATE__", today)
-
-            # Remove HTML comment placeholders from template
-            content = re.sub(r'\n*<!--\s*\n.*?\n-->\n*', '\n\n', content, flags=re.DOTALL)
-            # Collapse excessive blank lines left by removal
-            content = re.sub(r'\n{3,}', '\n\n', content)
-            notes_path.write_text(_set_title_heading(content, capped_title))
+    # The new notes.md holds only the title heading, verbatim (todo_1450). The template's sections
+    # and hints are guidance (template_guidance), never copied: placeholder sections are what
+    # todo_1451 removes (fields are engine-owned and never repeated in notes bodies either).
+    # Exclusive create ("x" = O_CREAT|O_EXCL): refuses any existing path, including a symlink, and
+    # never follows one.
+    with open(target_dir / "notes.md", "x") as fh:
+        fh.write(_set_title_heading("", capped_title).rstrip("\n") + "\n")
 
     # Ensure data directory and status file exist (required for loading)
     (target_dir / "data").mkdir(exist_ok=True)
@@ -5164,6 +5173,11 @@ def cmd_create(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path], 
             lines.append(c("  ⚠ Verification mismatches:", Colors.YELLOW))
             for m in v["mismatches"]:
                 lines.append(c(f"    - {m}", Colors.YELLOW))
+        g = result.get("guidance")
+        if g and g.get("sections"):          # todo_1451: after the lines callers parse
+            lines.append(c("  Suggested sections (from %s): %s"
+                           % (g["template"], ", ".join(s["heading"] for s in g["sections"])),
+                           Colors.DIM))
         return "\n".join(lines)
     return ops_failed(result)
 
@@ -5840,10 +5854,29 @@ def update_notes_section(notes_path: Path, section: str, new_content: str) -> No
             new_lines = (lines[:start + 1] + ["", new_content, ""] + lines[end:])
         else:
             # Section didn't exist — append it (as a `### ` subtab section when a `## Contents` exists).
-            new_lines = lines + ["", f"### {section}" if has_contents else f"## {section}",
-                                 "", new_content, ""]
+            # A file with no `##` heading at all (a new todo is just its title, todo_1451) starts its
+            # Contents subtab here, so sections never fall back to the legacy flat layout.
+            if not has_contents and not any(lvl == 2 for _, lvl, _t in headings):
+                new_lines = lines + ["", "## Contents", "", f"### {section}", "", new_content, ""]
+            else:
+                new_lines = lines + ["", f"### {section}" if has_contents else f"## {section}",
+                                     "", new_content, ""]
 
         notes_path.write_text("\n".join(new_lines))
+
+
+def cmd_template(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
+    """Show the notes template as guidance (todo_1451). Usage: template"""
+    try:
+        g = template_guidance()
+    except (OSError, UnicodeError) as e:
+        return fail(f"notes template unreadable: {e}")
+    if g is None:
+        return c("No notes template found.", Colors.YELLOW)
+    lines = [c(f"Suggested sections (from {g['template']}):", Colors.BOLD)]
+    for sec in g["sections"]:
+        lines.append(f"  {sec['heading']}" + (c(f" — {sec['hint']}", Colors.DIM) if sec["hint"] else ""))
+    return "\n".join(lines)
 
 
 def cmd_get_section(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
@@ -6579,6 +6612,12 @@ List all current URI assignments for a todo.
     assigned IP2
     assigned 0038
 """,
+    "template": """
+{bold}template{reset}
+
+Show the notes template's suggested sections and hints (todo_1451). New todos get only their title;
+the template is guidance, not copied into notes.md. Also: --json template.
+""",
     "create": """
 {bold}create{reset} <name> [--parent <ref>] [--status <s>] [--tags t1,t2] [--flags f1,f2]
 
@@ -6711,6 +6750,7 @@ def run_command(line: str, interactive: bool = True) -> str | None:
         "flag": lambda: cmd_flag(args, todos, refs),
         "tag": lambda: cmd_tag(args, todos, refs),
         "create": lambda: cmd_create(args, todos, refs, interactive),
+        "template": lambda: cmd_template(args, todos, refs),
         "move": lambda: cmd_move(args, todos, refs),
         "link": lambda: cmd_link(args, todos, refs),
         "edit": lambda: cmd_edit(args, todos, refs),
@@ -6878,6 +6918,11 @@ def run_json_command(args: list[str]) -> None:
                 result = {"error": "Usage: check-transition <identifier> <to_status> [--note <text>]"}
             else:
                 result = ops_check_transition(ident, to_st, note=note_txt)
+        elif cmd == "template":
+            try:
+                result = template_guidance() or {"error": "No notes template found"}
+            except (OSError, UnicodeError) as e:
+                result = {"error": f"notes template unreadable: {e}"}
         elif cmd == "create":
             name = _pop_flag(cmd_args, "--name") or (cmd_args[0] if cmd_args else None)
             if not name:

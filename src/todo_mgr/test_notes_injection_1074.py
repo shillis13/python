@@ -185,6 +185,11 @@ def tree(tmp_path, monkeypatch):
         capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     monkeypatch.setattr(tm, "CURRENT_ROOT", root)
+    # A new todo is now only its title (todo_1451: the template is guidance, not copied), so seed
+    # the sections a worked-on todo has. These tests are about section edits, not creation.
+    notes = next(root.glob("todo_0001_*")) / "notes.md"
+    notes.write_text(notes.read_text().rstrip("\n") + "\n\n## Contents\n\n### Summary\n\nseed summary\n\n"
+                     "### Approach\n\nseed approach\n\n### Notes\n\nseed notes\n")
     return root
 
 
