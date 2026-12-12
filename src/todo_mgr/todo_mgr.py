@@ -82,6 +82,9 @@ def get_template_dirs() -> list[Path]:
     return [
         CURRENT_ROOT / "_todo_item_template",
         CURRENT_ROOT / "todo_item",  # legacy
+        # todo_0187: an older template (placeholder notes.md, no status). Registered so discovery and
+        # validate skip it; whether to keep or delete it is todo_1092's question.
+        CURRENT_ROOT / "template_todo_item",
     ]
 
 STATUS_ORDER = [
@@ -443,6 +446,35 @@ def _in_todo_hierarchy(path: Path) -> bool:
     return True
 
 
+MISSING_STATUS_DEFAULT = "Triaging"
+MISSING_STATUS_FLAG = "missing_status"
+# Status-less todos found by the last load_todos() call. Only the list/kanban views print the notice:
+# other commands' first stderr line is a contract (e.g. set-notes' "conflict: ..." read by UAI todo_1707).
+_LAST_MISSING_STATUS: list[str] = []
+
+
+def _warn_missing_status() -> None:
+    """todo_0187: name status-less todos on stderr, for the list and kanban views only."""
+    if _LAST_MISSING_STATUS:
+        print(f"todo_mgr: {len(_LAST_MISSING_STATUS)} todo(s) have no status file; shown as "
+              f"{MISSING_STATUS_DEFAULT} with flag {MISSING_STATUS_FLAG} (todo_0187): "
+              f"{', '.join(_LAST_MISSING_STATUS)}", file=sys.stderr)
+
+
+def _dirs_without_status() -> list[Path]:
+    """todo_0187: directories that meet the todo floor (notes.md or summary) but hold no `*.status` file.
+
+    Membership (templates, excluded dirs, hierarchy) is left to load_todos' own filters. One os.walk
+    keeps this cheaper than a second rglob.
+    """
+    found: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(CURRENT_ROOT):
+        if ("notes.md" in filenames or "summary" in filenames) and not any(
+                f.endswith(".status") for f in filenames):
+            found.append(Path(dirpath))
+    return sorted(found)
+
+
 def load_todos(include_completed: bool = False, include_trash: bool = False) -> dict[Path, Todo]:
     """Load all todos from filesystem.
 
@@ -457,10 +489,15 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
         excluded_dirs.add("completed")
     if not include_trash:
         excluded_dirs.add("trash")
-    
-    for status_file in CURRENT_ROOT.rglob("*.status"):
-        todo_dir = status_file.parent
-        
+
+    # todo_0187: a todo with no status file used to be skipped here, so it vanished from every view.
+    # It is now loaded as Triaging, carries the MISSING_STATUS_FLAG flag, and is named on stderr.
+    # Nothing is written: `status` creates the file, and `validate` still reports it as missing_status.
+    discovered = [(p.parent, p.stem) for p in CURRENT_ROOT.rglob("*.status")]
+    discovered += [(d, MISSING_STATUS_DEFAULT) for d in _dirs_without_status()]
+    missing_status: list[Path] = []
+
+    for todo_dir, status in discovered:
         # Skip if in template directory
         if todo_dir.name in template_names:
             continue
@@ -482,8 +519,10 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
         if not _in_todo_hierarchy(todo_dir):
             continue
 
-        status = status_file.stem
         flags = sorted(f.stem for f in todo_dir.glob("*.flag"))
+        if not any(todo_dir.glob("*.status")):
+            flags = sorted({*flags, MISSING_STATUS_FLAG})
+            missing_status.append(todo_dir)
         tags = sorted(t.stem for t in todo_dir.glob("*.tag"))
         # Priority (todo_0652): one High/Low marker; absent = Normal. Preserve
         # legacy high_priority.flag todos until their first explicit mutation.
@@ -551,7 +590,9 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
             priority=priority,
             origin=origin,
         )
-    
+
+    _LAST_MISSING_STATUS[:] = sorted(str(d.relative_to(CURRENT_ROOT)) for d in missing_status)
+
     # Populate children (guard against self-listing)
     for todo in todos.values():
         if todo.parent and todo.parent in todos and todo.parent != todo.path:
@@ -3600,6 +3641,10 @@ def ops_validate() -> dict:
     # load_todos: not a template, no excluded ancestor, and satisfying the Unified
     # Work Tracking floor of `notes.md` OR `summary`. Everything except the status
     # glob. A name-pattern scan would have been a second, competing definition.
+    #
+    # todo_0187: load_todos() now also returns status-less todos (as Triaging, flagged
+    # missing_status), so the reasoning above is history. The directory domain stays,
+    # because it is the definition this check was reviewed against.
     for todo_dir in _candidate_todo_dirs():
         if list(todo_dir.glob("*.status")):
             continue
@@ -6689,6 +6734,8 @@ def run_command(line: str, interactive: bool = True) -> str | None:
     }
 
     if cmd in commands:
+        if cmd in ("list", "kanban"):
+            _warn_missing_status()
         return commands[cmd]()
 
     # REPL-only commands
@@ -6804,6 +6851,7 @@ def run_json_command(args: list[str]) -> None:
                     sort_key=opts["sort_key"], include_all=opts["include_all"],
                     include_done=opts["include_done"], include_cancelled=opts["include_cancelled"],
                 )
+                _warn_missing_status()
         elif cmd == "get":
             if not cmd_args:
                 result = {"error": "Usage: get <identifier>"}
@@ -6946,6 +6994,7 @@ def run_json_command(args: list[str]) -> None:
                     }
         elif cmd == "kanban":
             result = ops_kanban()
+            _warn_missing_status()
         elif cmd == "validate":
             result = ops_validate()
         elif cmd == "assign":
