@@ -50,13 +50,44 @@ class SendWaitTests(unittest.TestCase):
         tm._AI_ROOT, tm._notify_root_ok, tm.subprocess.run = self.saved
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_comment_notify_send_passes_wait(self):
-        out = tm._notify_comment("todo_0001", [f"uai://session/{FAKE}"], "t", "PianoMan",
-                                 "0123abcd")
+    def test_comment_notify_goes_through_the_shared_notifier_not_the_cli(self):
+        """todo_1682 rebase: comment notifications call lib_notify_recipients, whose
+        send_message library call is synchronous (b4a01b98: library calls are unchanged unless
+        passed deliver="background"), so no `send` subprocess and no --wait is needed."""
+        seen = []
+
+        class _Lib:
+            def notify_recipients(self, recipients, subject, body, ref, sender, deadline=None):
+                seen.append((list(recipients), ref))
+                return [{"recipient": r, "outcome": "delivered", "reason": ""}
+                        for r in recipients]
+
+        saved = tm._notifier
+        tm._notifier = lambda: _Lib()
+        try:
+            out = tm._notify_comment("todo_0001", [f"uai://session/{FAKE}"], "t",
+                                     "PianoMan", "0123abcd")
+        finally:
+            tm._notifier = saved
         self.assertEqual(out["sent"], [f"uai://session/{FAKE}"])
-        argv = self.calls[0]
-        self.assertEqual(argv[2], "send")
-        self.assertIn("--wait", argv)
+        self.assertEqual(seen, [([f"uai://session/{FAKE}"], "todo_0001")])
+        self.assertFalse([a for a in self.calls if len(a) > 2 and a[2] == "send"])
+
+    def test_stored_but_not_nudged_is_not_reported_as_sent(self):
+        class _Lib:
+            def notify_recipients(self, recipients, *a, **k):
+                return [{"recipient": r, "outcome": "stored_not_nudged", "reason": "queued"}
+                        for r in recipients]
+
+        saved = tm._notifier
+        tm._notifier = lambda: _Lib()
+        try:
+            out = tm._notify_comment("todo_0001", [f"uai://session/{FAKE}"], "t",
+                                     "PianoMan", "0123abcd")
+        finally:
+            tm._notifier = saved
+        self.assertEqual(out["sent"], [])
+        self.assertTrue(out["failed"][0]["error"].startswith("stored_not_nudged"))
 
     def test_pending_shape_alone_is_not_reported_as_delivered(self):
         """Without --wait the CLI would answer `delivery: {"state": "pending"}`; the parser must

@@ -204,18 +204,32 @@ class SendResultParsingTests(unittest.TestCase):
 # interruptions on 2026-08-07 before it was traced.
 #
 # They now run against a fake AI_ROOT with its own canonical todo tree and a
-# recording messaging.py. The assertions are unchanged; only the blast radius is.
+# recording notifier library (lib_notify_recipients, todo_1682; it was a fake
+# messaging.py while todo_mgr shelled out to the CLI). The assertions are
+# unchanged; only the blast radius is.
 # Deliberately NOT "fixed" by pointing them at the live canonical store, which
 # would trade a live inbox mutation for a live todo mutation.
-_FAKE_CLI = """#!/usr/bin/env python3
-import json, os, sys
+_FAKE_NOTIFIER = """
+import json, os
 from pathlib import Path
-Path(os.environ["T0798_SENTINEL"]).open("a").write(json.dumps(sys.argv[1:]) + "\\n")
-print(json.dumps({"success": True, "message_id": "fake",
-                  "delivery": [{"to": sys.argv[sys.argv.index("--to") + 1]
-                                if "--to" in sys.argv else "unknown",
-                                "delivered": True, "mode": "fake"}]}))
+def notify_recipients(recipients, subject, body, ref, sender, deadline=None):
+    rows = []
+    for to in recipients:
+        Path(os.environ["T0798_SENTINEL"]).open("a").write(
+            json.dumps({"to": to, "subject": subject, "sender": sender}) + "\\n")
+        rows.append({"recipient": to, "outcome": "delivered", "reason": ""})
+    return rows
 """
+
+
+def _install_id_alloc(ai_root: Path) -> None:
+    """todo_1693: todo_mgr refuses to create without lib_id_alloc under AI_ROOT. Copy the
+    real one from the AI_ROOT this test runs against into the fake root."""
+    src = Path(os.environ.get("AI_ROOT") or (Path.home() / "AI" / "ai_root")) \
+        / "ai_general" / "scripts" / "utils" / "lib_id_alloc.py"
+    dst = ai_root / "ai_general" / "scripts" / "utils"
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src, dst / "lib_id_alloc.py")
 
 
 def _hermetic_ai_root(tmp: Path) -> tuple[Path, Path, Path]:
@@ -225,7 +239,8 @@ def _hermetic_ai_root(tmp: Path) -> tuple[Path, Path, Path]:
     canonical.mkdir(parents=True, exist_ok=True)
     cli_dir = ai_root / "ai_general" / "scripts" / "messages"
     cli_dir.mkdir(parents=True, exist_ok=True)
-    (cli_dir / "messaging.py").write_text(_FAKE_CLI)
+    (cli_dir / "lib_notify_recipients.py").write_text(_FAKE_NOTIFIER)
+    _install_id_alloc(ai_root)
     return ai_root, canonical, tmp / "messaging_invoked.log"
 
 

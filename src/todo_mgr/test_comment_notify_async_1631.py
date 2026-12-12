@@ -12,7 +12,7 @@ hid the implementer from the separation-of-duties lock.
 
 No test here spawns a notifier against the live tree (team Rule 11): in-process
 tests replace _SPAWN_NOTIFIER, and the end-to-end ones run in a hermetic AI_ROOT
-with a stub messaging CLI.
+with a stub notifier library (lib_notify_recipients, todo_1682).
 
 Run: python3 test_comment_notify_async_1631.py
 """
@@ -236,14 +236,28 @@ class NotifyStateTests(unittest.TestCase):
         self.assertEqual([u["to"] for u in out["unconfirmed"]], ["a", "b"])
 
 
-_SLOW_CLI = """#!/usr/bin/env python3
-import json, os, sys, time
+_SLOW_NOTIFIER = """
+import json, os, time
 from pathlib import Path
-time.sleep(float(os.environ.get("T1631_DELAY", "0")))
-Path(os.environ["T1631_SENTINEL"]).open("a").write(json.dumps(
-    {"argv": sys.argv[1:], "sender": os.environ.get("AI_TRACKING_ID", "")}) + "\\n")
-print(json.dumps({"success": True, "delivery": [{"to": "x", "delivered": True}]}))
+def notify_recipients(recipients, subject, body, ref, sender, deadline=None):
+    rows = []
+    for to in recipients:
+        time.sleep(float(os.environ.get("T1631_DELAY", "0")))
+        Path(os.environ["T1631_SENTINEL"]).open("a").write(json.dumps(
+            {"to": to, "subject": subject, "sender": sender}) + "\\n")
+        rows.append({"recipient": to, "outcome": "delivered", "reason": ""})
+    return rows
 """
+
+
+def _install_id_alloc(ai_root: Path) -> None:
+    """todo_1693: todo_mgr refuses to create without lib_id_alloc under AI_ROOT. Copy the
+    real one from the AI_ROOT this test runs against into the fake root."""
+    src = Path(os.environ.get("AI_ROOT") or (Path.home() / "AI" / "ai_root")) \
+        / "ai_general" / "scripts" / "utils" / "lib_id_alloc.py"
+    dst = ai_root / "ai_general" / "scripts" / "utils"
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src, dst / "lib_id_alloc.py")
 
 
 class HermeticEndToEndTests(unittest.TestCase):
@@ -256,7 +270,8 @@ class HermeticEndToEndTests(unittest.TestCase):
         self.canonical.mkdir(parents=True)
         cli = self.ai_root / "ai_general" / "scripts" / "messages"
         cli.mkdir(parents=True)
-        (cli / "messaging.py").write_text(_SLOW_CLI)
+        (cli / "lib_notify_recipients.py").write_text(_SLOW_NOTIFIER)
+        _install_id_alloc(self.ai_root)
         (self.ai_root / "ai_general" / "logs").mkdir()
         self.sentinel = self.tmp / "sent.jsonl"
 

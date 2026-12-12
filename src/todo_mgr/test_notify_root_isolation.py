@@ -13,8 +13,8 @@ muting the entire fleet for 30 minutes was the only option.
 
 HERMETIC BY CONSTRUCTION, and that is the point (Caliper B2): every case here runs
 the real `todo_mgr.py` bytes against a TEMPORARY fake AI_ROOT with its own
-canonical `ai_general/work/todos` tree and a fake `messaging.py` that records
-invocation. Nothing touches the live todo store or live comms. Proving "the real
+canonical `ai_general/work/todos` tree and a fake `lib_notify_recipients.py`
+(the shared notifier, todo_1682) that records invocation. Nothing touches the live todo store or live comms. Proving "the real
 root is allowed" by aiming at the actual canonical store would trade a live inbox
 mutation for a live todo mutation.
 """
@@ -31,26 +31,38 @@ HERE = Path(__file__).resolve().parent
 PY_SRC = HERE.parent
 SCRIPT = HERE / "todo_mgr.py"
 
-# Written by the fake CLI on every invocation. Its presence is the sentinel that
+# Written by the fake notifier once per recipient. Its presence is the sentinel that
 # distinguishes "send attempted" from "send suppressed".
 SENTINEL = "messaging_invoked.log"
 
 # ONE JSON line per invocation. A first version wrote the raw argv, and the message
 # BODY contains blank lines — so counting `splitlines()` read 5 sends for a single
 # call. The counter, not the product, was wrong.
-FAKE_CLI = '''#!/usr/bin/env python3
-import json, os, sys
+FAKE_NOTIFIER = '''
+import json, os
 from pathlib import Path
-Path(os.environ["T0798_SENTINEL"]).open("a").write(json.dumps(sys.argv[1:]) + "\\n")
-print(json.dumps({"success": True, "message_id": "fake",
-                  "delivery": [{"to": sys.argv[sys.argv.index("--to") + 1]
-                                if "--to" in sys.argv else "unknown",
-                                "delivered": True, "mode": "fake"}]}))
+def notify_recipients(recipients, subject, body, ref, sender, deadline=None):
+    rows = []
+    for to in recipients:
+        Path(os.environ["T0798_SENTINEL"]).open("a").write(
+            json.dumps({"to": to, "subject": subject, "sender": sender}) + "\\n")
+        rows.append({"recipient": to, "outcome": "delivered", "reason": ""})
+    return rows
 '''
 
 
+def _install_id_alloc(ai_root: Path) -> None:
+    """todo_1693: todo_mgr refuses to create without lib_id_alloc under AI_ROOT. Copy the
+    real one from the AI_ROOT this test runs against into the fake root."""
+    src = Path(os.environ.get("AI_ROOT") or (Path.home() / "AI" / "ai_root")) \
+        / "ai_general" / "scripts" / "utils" / "lib_id_alloc.py"
+    dst = ai_root / "ai_general" / "scripts" / "utils"
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src, dst / "lib_id_alloc.py")
+
+
 class Env:
-    """A complete fake AI_ROOT: canonical todo tree + recording messaging CLI."""
+    """A complete fake AI_ROOT: canonical todo tree + recording notifier library."""
 
     def __init__(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="t0798_"))
@@ -59,7 +71,8 @@ class Env:
         self.canonical.mkdir(parents=True)
         cli = self.ai_root / "ai_general" / "scripts" / "messages"
         cli.mkdir(parents=True)
-        (cli / "messaging.py").write_text(FAKE_CLI)
+        (cli / "lib_notify_recipients.py").write_text(FAKE_NOTIFIER)
+        _install_id_alloc(self.ai_root)
         self.sentinel = self.base / SENTINEL
         self.external = self.base / "fixture_store"
         self.external.mkdir()

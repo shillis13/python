@@ -2267,6 +2267,39 @@ def _notify_root_ok() -> tuple[bool, str]:
     return False, f"todo root {root} is outside the canonical store {real}"
 
 
+# ── todo_1682: the shared notifier ─────────────────────────────────────────────────────────
+# Comment notifications go through ai_general/scripts/messages/lib_notify_recipients.py, the one
+# notifier that sends stored mail with a prompt nudge and reports one outcome per recipient. It
+# is loaded by path, like lib_id_alloc (todo_1693), because todo_mgr lives in another repo.
+_NOTIFIER: dict = {}
+
+
+def _notifier():
+    """lib_notify_recipients, loaded by path from the AI_ROOT install (todo_1682).
+
+    Cached per path, so a caller that moves _AI_ROOT loads from the new place. A missing
+    library raises; _notify_comment reports that against every recipient."""
+    path = _AI_ROOT / "ai_general" / "scripts" / "messages" / "lib_notify_recipients.py"
+    key = str(path)
+    if key not in _NOTIFIER:
+        import importlib.util
+        if not path.is_file():
+            raise RuntimeError(f"the notifier library was not found at {path}; "
+                               "nobody was notified (todo_1682)")
+        # A private module name, so another module called lib_notify_recipients can never
+        # stand in for it. Registered only while it loads, kept only if it loaded completely.
+        name = "_todo_mgr_lib_notify_recipients"
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(name, None)
+        _NOTIFIER[key] = mod
+    return _NOTIFIER[key]
+
+
 def _notify_comment(todo_id: str, recipients: list[str], text: str,
                     commenter: str, comment_id: str, deadline: "float | None" = None) -> dict:
     """Tell each assignee a comment landed on their todo. Never raises.
@@ -2276,10 +2309,10 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
     eight days. Sent at `prompt` urgency because a rejection the owner does not
     see is the whole defect.
 
-    Shelled out rather than importing the comms package: todo_mgr ships as a
-    portable package (see uai_toolkit/DESIGN.md) and must not hard-depend on
-    ai_general. A missing CLI degrades to "not notified" — REPORTED, never
-    silent, because a notification that quietly fails is the bug we are fixing.
+    Sent through the shared notifier, lib_notify_recipients (todo_1682): stored mail
+    with a prompt nudge, one outcome per recipient. A missing library degrades to
+    "not notified" — REPORTED, never silent, because a notification that quietly
+    fails is the bug we are fixing.
     """
     # `unconfirmed`: the send was still running when it was cut off, or never
     # started because the overall bound ran out. Its message may well have been
@@ -2296,55 +2329,35 @@ def _notify_comment(todo_id: str, recipients: list[str], text: str,
         outcome["failed"] = [{"to": r, "error": f"not notified: {why}"}
                              for r in recipients]
         return outcome
-    cli = _AI_ROOT / "ai_general" / "scripts" / "messages" / "messaging.py"
-    if not cli.exists():
-        outcome["failed"] = [{"to": r, "error": f"messaging CLI not found at {cli}"}
-                             for r in recipients]
-        return outcome
     who = commenter or "someone"
     body = (f"New comment on {todo_id} from {who}:\n\n{text}\n\n"
             f"(comment {comment_id} — read the full thread with: "
             f"todos-mgr history {todo_id})")
-    for to in recipients:
-        if deadline is not None and time.monotonic() >= deadline:
-            outcome["unconfirmed"].append(
-                {"to": to, "error": "not attempted: the notifier's overall time bound ran out"})
-            continue
-        try:
-            # The commenter is named in the SUBJECT and BODY, not via a sender flag:
-            # comms stamps the real calling identity, which is right — a forgeable
-            # sender is worse than an indirect one.
-            #
-            # --reply-to none satisfies the required nullable contract (omitting it
-            # emits a deprecation warning on stderr). --format json because the exit
-            # code CANNOT be trusted here: comms returns 0 while reporting
-            # {"success": false, "error_type": "SenderUnresolved"}, so an rc check
-            # reports a message nobody received as sent — the very defect this todo
-            # exists to remove. Parse stdout JSON first, even on nonzero.
-            # (todo_0738, review 1)
-            proc = subprocess.run(
-                [sys.executable, str(cli), "send", "--to", to,
-                 "--subject", f"Comment on {todo_id} from {who}",
-                 "--urgency", "prompt", "--content", body,
-                 "--reply-to", "none", "--format", "json",
-                 # todo_1716: without --wait, send returns once stored
-                 # (delivery "pending"); _parse_send_result needs the outcome.
-                 "--wait"],
-                capture_output=True, text=True, timeout=30, env=_notify_env(who),
-            )
-            ok, detail = _parse_send_result(proc)
-            if ok:
-                outcome["sent"].append(to)
-            else:
-                outcome["failed"].append({"to": to, "error": detail})
-        except subprocess.TimeoutExpired:
-            # A fan-out send nudges each member in turn (~8 s each, todo_1631), so
-            # a big team overruns 30 s AFTER its messages are written. Reporting
-            # that as "failed" told the commenter nobody was told when most were.
-            outcome["unconfirmed"].append(
-                {"to": to, "error": "unconfirmed: the send was still running after 30 s"})
-        except Exception as e:  # noqa: BLE001 - a failed notify must not lose the comment
-            outcome["failed"].append({"to": to, "error": str(e)[:200]})
+    try:
+        notifier = _notifier()
+        # The commenter is named in the SUBJECT and BODY, never as the sender: the
+        # sender is the fixed service identity, or a real session's own id (_notify_env).
+        rows = notifier.notify_recipients(
+            recipients, f"Comment on {todo_id} from {who}", body, todo_id,
+            _notify_env(who)["AI_TRACKING_ID"], deadline=deadline)
+    except Exception as e:  # noqa: BLE001 - a failed notify must not lose the comment
+        print(f"todo_mgr: comment {comment_id} on {todo_id}: nobody was notified: {e}",
+              file=sys.stderr)
+        outcome["failed"] = [{"to": r, "error": str(e)[:200]} for r in recipients]
+        return outcome
+    # The recorded format is unchanged: sent / failed / unconfirmed. Only `delivered`
+    # (a nudge reached the recipient) counts as sent; mail that was stored but reached
+    # nobody is still "not notified", with the shared notifier's outcome word in front.
+    for row in rows:
+        to, word, reason = row.get("recipient"), row.get("outcome"), row.get("reason") or ""
+        if word == "delivered":
+            outcome["sent"].append(to)
+        elif word == "not_attempted":
+            outcome["unconfirmed"].append({"to": to, "error": reason[:200]})
+        elif word == "failed":
+            outcome["failed"].append({"to": to, "error": reason[:200]})
+        else:
+            outcome["failed"].append({"to": to, "error": f"{word}: {reason}"[:200]})
     return outcome
 
 
