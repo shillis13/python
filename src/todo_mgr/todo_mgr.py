@@ -3391,6 +3391,25 @@ def ops_complete(identifier: str, override: str = "") -> dict:
         if not todo:
             return {"success": False, "error": f"Todo not found: {identifier}"}
 
+        # todo_1248: completing moves the WHOLE folder into completed/, child todos included. An
+        # active child moved with it drops out of get/move/list (they don't look in completed/),
+        # so refuse before changing anything and name the children to finish or move out first.
+        active_children = sorted(
+            t.name for p, t in todos.items()
+            if p != path and path in p.parents and t.status not in ("Done", "Cancelled"))
+        # A child todo whose files don't load (no status file, todo_1677's damaged case) is not in
+        # `todos`, so the status check above can't see it. Moving it is just as stranding: refuse
+        # for any todo folder inside this one that didn't load. (Throughline, r1 review)
+        active_children += sorted(
+            d.name for d in _candidate_todo_dirs(under=path) if d != path and d not in todos)
+        if active_children:
+            return {"success": False, "code": "ACTIVE_CHILDREN",
+                    "active_children": active_children,
+                    "error": (f"Not completed: {todo.name} has {len(active_children)} active child "
+                              f"todo(s): {', '.join(active_children)}. Completing it would move them "
+                              f"into completed/ with it. Complete or cancel them, or move them out "
+                              f"('move <child> to root'), first.")}
+
         # todo_0718: `complete` is an X→Done move, so it must pass the SAME transition gate as set_status —
         # otherwise it's a trivial ladder bypass (any state straight to Done). Warn-only by default; refuses
         # only in enforce mode; --override forces (Prism inc-2 (A), Hamilton rollout cond. 1).
@@ -3482,7 +3501,7 @@ def ops_kanban(include_done: bool = False, include_cancelled: bool = False) -> d
     return {"columns": columns, "summary": summary, "total_active": sum(summary.values())}
 
 
-def _candidate_todo_dirs() -> list[Path]:
+def _candidate_todo_dirs(under: Path | None = None) -> list[Path]:
     """Every directory that IS a todo, decided without consulting `*.status`.
 
     todo_1056. This exists so a missing-status check has a domain that can contain
@@ -3499,12 +3518,14 @@ def _candidate_todo_dirs() -> list[Path]:
     `load_todos(include_completed=True, include_trash=True)`. A trashed todo with no
     status is still reported; suppressing it here would be this function inventing a
     policy its only caller did not ask for.
+
+    `under` limits the walk to one subtree (todo_1248: the folders inside a todo being completed).
     """
     template_names = {tpl.name for tpl in get_template_dirs() if tpl.exists()}
     excluded_dirs = {"incoming", "groups", "__pycache__"}
 
     found: list[Path] = []
-    for candidate in CURRENT_ROOT.rglob("*"):
+    for candidate in (under or CURRENT_ROOT).rglob("*"):
         if not candidate.is_dir():
             continue
         if candidate.name in template_names:
