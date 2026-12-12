@@ -772,6 +772,21 @@ def render_tree(todos: dict[Path, Todo], include_done: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _todo_sort_fn(sort_key: str | None, inverse_ref: dict[Path, str]):
+    """The sort for an explicit --sort key: one definition for the table and for --json list
+    (todo_0891), so both modes order the same todos the same way. `ref` sorts by the reference
+    codes the caller shows. An unknown or missing key sorts by status code."""
+    sort_funcs = {
+        "name": lambda t: (t.name.lower(),),
+        "status": lambda t: (STATUS_TO_CODE.get(t.status, "ZZ"), t.name),
+        "created": lambda t: (t.created or "9999", t.name),
+        "updated": lambda t: (t.updated or "9999", t.name),
+        "ref": lambda t: (inverse_ref.get(t.path, "ZZZ"),),
+        "flags": lambda t: (",".join(t.flags) if t.flags else "zzz", t.name),
+    }
+    return sort_funcs.get(sort_key, sort_funcs["status"])
+
+
 def format_table(todos: list[Todo], sort_key: str = "status",
                   indent_children: bool = True,
                   show_dates: bool = False) -> str:
@@ -814,16 +829,7 @@ def format_table(todos: list[Todo], sort_key: str = "status",
     ref_map = build_reference_map({todo.path: todo for todo in todos})
     inverse_ref = {path: ref for ref, path in ref_map.items()}
 
-    # Build sort function
-    sort_funcs = {
-        "name": lambda t: (t.name.lower(),),
-        "status": lambda t: (STATUS_TO_CODE.get(t.status, "ZZ"), t.name),
-        "created": lambda t: (t.created or "9999", t.name),
-        "updated": lambda t: (t.updated or "9999", t.name),
-        "ref": lambda t: (inverse_ref.get(t.path, "ZZZ"),),
-        "flags": lambda t: (",".join(t.flags) if t.flags else "zzz", t.name),
-    }
-    sort_fn = sort_funcs.get(sort_key, sort_funcs["status"])
+    sort_fn = _todo_sort_fn(sort_key, inverse_ref)
 
     # Build display order with optional hierarchy
     todo_paths = {t.path for t in todos}
@@ -2636,7 +2642,7 @@ def ops_list(
     include_cancelled: bool = False,
 ) -> dict:
     """List todos with filtering. Returns {"todos": [dict], "count": int}."""
-    needs_completed = include_all or include_done
+    needs_completed = include_all or include_done or include_cancelled
     if status and not needs_completed:
         try:
             needs_completed = resolve_status(status) in ("Done", "Cancelled")
@@ -2654,18 +2660,18 @@ def ops_list(
         except ValueError:
             return {"todos": [], "count": 0, "error": f"Unknown status: {status}"}
 
-    results = []
+    matched: list[Todo] = []
     for path, todo in todos.items():
-        # Status visibility filtering
-        if not include_all:
+        # An explicit status filter wins over the default hiding of Done/Cancelled: `--status Done`
+        # used to load completed todos and then hide every one of them (todo_0891).
+        if resolved_status:
+            if todo.status != resolved_status:
+                continue
+        elif not include_all:
             if todo.status == "Done" and not include_done:
                 continue
             if todo.status == "Cancelled" and not include_cancelled:
                 continue
-
-        # Explicit status filter
-        if resolved_status and todo.status != resolved_status:
-            continue
 
         if tag and tag not in todo.tags:
             continue
@@ -2676,18 +2682,15 @@ def ops_list(
         if name_pattern and not fnmatch.fnmatch(todo.name.lower(), name_pattern.lower()):
             continue
 
-        ref = inverse_ref.get(path, "")
-        results.append(todo_to_dict(todo, ref))
+        matched.append(todo)
 
-    # Sort
-    status_order = {s: i for i, (s, _) in enumerate(STATUS_ORDER)}
-    if sort_key == "created":
-        results.sort(key=lambda t: t.get("created", ""))
-    elif sort_key == "updated":
-        results.sort(key=lambda t: t.get("updated", ""))
-    elif sort_key == "name":
-        results.sort(key=lambda t: t["id"])
-    else:
+    # An explicit key sorts exactly as the table does (todo_0891: `ref` and `flags` used to fall
+    # through to status order while reporting success). No key keeps the JSON default: ladder order.
+    if sort_key:
+        matched.sort(key=_todo_sort_fn(sort_key, inverse_ref))
+    results = [todo_to_dict(todo, inverse_ref.get(todo.path, "")) for todo in matched]
+    if not sort_key:
+        status_order = {s: i for i, (s, _) in enumerate(STATUS_ORDER)}
         results.sort(key=lambda t: (status_order.get(t["status"], 99), t["id"]))
 
     return {"todos": results, "count": len(results)}
@@ -3781,88 +3784,116 @@ def cmd_tree(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) ->
     return render_tree(todos, include_done=include_done)
 
 
+# todo_0891: ONE argument parser for `list`, used by text mode AND --json mode. JSON mode used to
+# read only --status/--tag/--flag/--assigned and drop everything else, so `--json list Reviewing`
+# returned the whole board, shaped like success. Text mode silently skipped unknown flags and a
+# second status-like word. Both modes now take the same arguments and refuse what they don't know.
+_LIST_VALUE_FLAGS = {"--sort": "sort_key", "--status": "status", "--tag": "tag",
+                     "--flag": "flag", "--assigned": "assigned"}
+_LIST_BOOL_FLAGS = {"--flat": "flat", "--show-dates": "show_dates", "--dates": "show_dates",
+                    "--all": "include_all", "--done": "include_done", "--cancelled": "include_cancelled"}
+_LIST_SORTS = ("name", "id", "status", "created", "updated", "ref", "flags")
+LIST_USAGE = ("Usage: list [status] [pattern] [--status S] [--tag T] [--flag F] [--assigned URI] "
+              "[--sort KEY] [--flat] [--show-dates] [--all | --done | --cancelled]  "
+              "(each option at most once, with a non-empty value)")
+
+
+def _parse_list_args(args: list[str]) -> tuple[dict, str | None]:
+    """Parse `list` arguments for both modes. Returns (options, error); error is None when valid.
+
+    A word without a wildcard is the status (code or name); a word with * or ? is the name pattern.
+    `status` comes back canonical (resolve_status); `sort_key` is None when not given, so each mode
+    keeps its own default order.
+    """
+    opts = {"status": None, "tag": None, "flag": None, "assigned": None, "name_pattern": None,
+            "sort_key": None, "flat": False, "show_dates": False,
+            "include_all": False, "include_done": False, "include_cancelled": False}
+    positional_status = None
+    seen: set[str] = set()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        name, eq, value = arg.partition("=")
+        if name in _LIST_VALUE_FLAGS:
+            if not eq:
+                # A following option is never taken as this one's value (`--tag --all`).
+                if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                    return opts, f"{name} needs a value"
+                i += 1
+                value = args[i]
+            if not value.strip():
+                return opts, f"{name} needs a non-empty value"
+            if name in seen:
+                # A repeat would silently replace the first value, unvalidated.
+                return opts, f"{name} given more than once"
+            seen.add(name)
+            opts[_LIST_VALUE_FLAGS[name]] = value
+        elif arg in _LIST_BOOL_FLAGS:
+            opts[_LIST_BOOL_FLAGS[arg]] = True
+        elif arg.startswith("--"):
+            return opts, f"unrecognised flag: {arg}"
+        elif "*" in arg or "?" in arg:
+            if opts["name_pattern"] is not None:
+                return opts, f"only one name pattern is allowed, got {opts['name_pattern']!r} and {arg!r}"
+            opts["name_pattern"] = arg
+        elif positional_status is None:
+            positional_status = arg
+        else:
+            return opts, (f"unexpected extra argument {arg!r}: list takes one status and one name "
+                          f"pattern, and a name pattern needs a wildcard (e.g. '*{arg}*')")
+        i += 1
+
+    try:
+        given = opts["status"]
+        if given is not None:
+            opts["status"] = resolve_status(given)
+        if positional_status is not None:
+            positional = resolve_status(positional_status)
+            if opts["status"] is not None and opts["status"] != positional:
+                return opts, f"two different statuses given: {positional_status!r} and --status {given!r}"
+            opts["status"] = positional
+    except ValueError as error:
+        return opts, str(error)
+
+    sort_key = opts["sort_key"]
+    if sort_key is not None:
+        if sort_key not in _LIST_SORTS:
+            return opts, f"Unknown sort key: {sort_key}. Valid: {', '.join(_LIST_SORTS)}"
+        if sort_key == "id":
+            opts["sort_key"] = "name"  # "id" and "name" both sort by todo directory name
+    return opts, None
+
+
 def cmd_list(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
     """List todos, optionally filtered by status.
 
     Args:
-        args: Command arguments. Supports status filter, --sort, and --flat.
+        args: Command arguments, parsed by _parse_list_args (the same parser --json list uses).
         todos: Dict of path to Todo objects.
         refs: Reference map.
 
     Returns:
         Formatted table string.
     """
-    status_filter = None
-    sort_key = "name"
-    flat = False
-    show_dates = False
-    show_all = False
-    show_done = False
-    show_cancelled = False
-    name_pattern = None
-    assigned_filter = None
-
-    # Parse args
-    positional_args = []
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg.startswith("--sort="):
-            sort_key = arg.split("=", 1)[1]
-        elif arg == "--sort" and i + 1 < len(args):
-            i += 1
-            sort_key = args[i]
-        elif arg == "--flat":
-            flat = True
-        elif arg in ("--show-dates", "--dates"):
-            show_dates = True
-        elif arg == "--all":
-            show_all = True
-        elif arg == "--done":
-            show_done = True
-        elif arg == "--cancelled":
-            show_cancelled = True
-        elif arg == "--assigned" and i + 1 < len(args):
-            i += 1
-            assigned_filter = args[i]
-        elif not arg.startswith("--"):
-            positional_args.append(arg)
-        i += 1
-
-    # Validate sort key
-    valid_sorts = ("name", "id", "status", "created", "updated", "ref", "flags")
-    if sort_key == "id":
-        sort_key = "name"  # "id" and "name" both sort by todo directory name
-    if sort_key not in valid_sorts:
-        return bad_args(f"Unknown sort key: {sort_key}. Valid: {', '.join(valid_sorts)}")
+    opts, error = _parse_list_args(args)
+    if error:
+        return bad_args(f"Error: {error}. {LIST_USAGE}")
+    status_filter = opts["status"]
+    sort_key = opts["sort_key"] or "name"
+    show_all = opts["include_all"]
+    show_done = opts["include_done"]
+    show_cancelled = opts["include_cancelled"]
 
     # Auto-show dates when sorting by date fields
-    if sort_key in ("created", "updated"):
-        show_dates = True
-
-    # Classify positional args as status filter or name pattern
-    for pos_arg in positional_args:
-        if "*" in pos_arg or "?" in pos_arg:
-            name_pattern = pos_arg
-        elif status_filter is None:
-            status_filter = pos_arg
+    show_dates = opts["show_dates"] or sort_key in ("created", "updated")
 
     # Reload with completed/ if needed
-    needs_completed = show_all or show_done
-    if status_filter and not needs_completed:
-        try:
-            needs_completed = resolve_status(status_filter) in ("Done", "Cancelled")
-        except ValueError:
-            pass
-    if needs_completed:
+    if show_all or show_done or show_cancelled or status_filter in ("Done", "Cancelled"):
         todos = load_todos(include_completed=True)
 
     # Apply status filter
     if status_filter:
-        sf = status_filter.lower()
-        if sf.upper() in STATUS_CODES:
-            sf = STATUS_CODES[sf.upper()].lower()
-        filtered = [t for t in todos.values() if t.status.lower() == sf]
+        filtered = [t for t in todos.values() if t.status == status_filter]
     elif show_all:
         filtered = list(todos.values())
     else:
@@ -3874,15 +3905,19 @@ def cmd_list(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) ->
         filtered = [t for t in todos.values() if t.status not in excluded]
 
     # Apply name pattern filter
-    if name_pattern:
+    if opts["name_pattern"]:
         filtered = [t for t in filtered
-                    if fnmatch.fnmatch(t.name.lower(), name_pattern.lower())]
+                    if fnmatch.fnmatch(t.name.lower(), opts["name_pattern"].lower())]
 
-    # Apply assigned URI filter
-    if assigned_filter:
-        filtered = [t for t in filtered if assigned_filter in t.assigned]
+    # Apply assigned URI, tag and flag filters
+    if opts["assigned"]:
+        filtered = [t for t in filtered if opts["assigned"] in t.assigned]
+    if opts["tag"]:
+        filtered = [t for t in filtered if opts["tag"] in t.tags]
+    if opts["flag"]:
+        filtered = [t for t in filtered if opts["flag"] in t.flags]
 
-    return format_table(filtered, sort_key=sort_key, indent_children=not flat,
+    return format_table(filtered, sort_key=sort_key, indent_children=not opts["flat"],
                         show_dates=show_dates)
 
 
@@ -6185,16 +6220,25 @@ By default, excludes Done and Cancelled to focus on active work.
     kanban --all     # Everything including archived
 """,
     "list": """
-{bold}list{reset} [status] [pattern] [--sort key] [--flat] [--show-dates]
+{bold}list{reset} [status] [pattern] [--status s] [--tag t] [--flag f] [--assigned uri] [--sort key] [--flat] [--show-dates] [--all|--done|--cancelled]
 
 List todos as a table with children indented under parents.
 
 By default, excludes Done and Cancelled. Children of visible parents
 are indented with a 2-space prefix to show hierarchy.
 
-Supports glob patterns with * and ? wildcards to filter by name.
+Supports glob patterns with * and ? wildcards to filter by name. A word
+without a wildcard is the status; a second such word is refused, so write
+a name filter as a pattern ('*uai_app*'). Unknown flags, empty values and
+repeated options are refused. --json list takes exactly the same arguments,
+and an explicit --sort orders the same way in both modes.
 
 {bold}Options:{reset}
+    --status <s>    Same as the positional status (code or name)
+    --tag <t>       Only todos with this tag
+    --flag <f>      Only todos with this flag
+    --assigned <uri>  Only todos assigned to this URI
+    --all / --done / --cancelled  Include completed todos
     --sort <key>    Sort by: name, status, created, updated, ref, flags
                     Default: status (then name within status)
     --flat          Disable child indentation (flat list)
@@ -6703,12 +6747,19 @@ def run_json_command(args: list[str]) -> None:
 
     try:
         if cmd == "list":
-            result = ops_list(
-                status=_pop_flag(cmd_args, "--status"),
-                tag=_pop_flag(cmd_args, "--tag"),
-                flag=_pop_flag(cmd_args, "--flag"),
-                assigned=_pop_flag(cmd_args, "--assigned"),
-            )
+            # todo_0891: the same parser as text mode, so positional filters are applied here too
+            # and an argument JSON mode can't honour is refused rather than dropped.
+            opts, error = _parse_list_args(cmd_args)
+            if error:
+                result = {"success": False, "argument_error": True, "todos": [], "count": 0,
+                          "error": f"Error: {error}. {LIST_USAGE}"}
+            else:
+                result = ops_list(
+                    status=opts["status"], tag=opts["tag"], flag=opts["flag"],
+                    assigned=opts["assigned"], name_pattern=opts["name_pattern"],
+                    sort_key=opts["sort_key"], include_all=opts["include_all"],
+                    include_done=opts["include_done"], include_cancelled=opts["include_cancelled"],
+                )
         elif cmd == "get":
             if not cmd_args:
                 result = {"error": "Usage: get <identifier>"}
