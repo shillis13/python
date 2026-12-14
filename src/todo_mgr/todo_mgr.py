@@ -2228,6 +2228,9 @@ def _snake(name: str) -> str:
 
 
 _IDENTITY_ALIAS_CACHE: dict[str, list[str]] = {}
+# todo_1757: identities whose lookup FAILED (not "found no other names"), with the reason, so a
+# failure is reported where the comment's outcome is instead of passing for an empty answer.
+_IDENTITY_LOOKUP_FAILED: dict[str, str] = {}
 
 
 _IDENTITY_STORE_WARNED = False
@@ -2282,24 +2285,90 @@ def _session_identity_aliases(ident: str) -> list[str]:
     store = next((c for c in _candidates if c.exists()), _candidates[0])
     if not store.exists():
         _warn_once_identity_store_missing(_candidates)
+    # todo_1757: every way the lookup can fail is now said out loud and kept apart from "no
+    # other names". A non-zero exit, a timeout or unreadable output used to return [] silently,
+    # and a display-name commenter then failed to match their own tracking id.
+    failure = ""
     try:
-        if store.exists():
+        if not store.exists():
+            failure = "identity store not found"
+        else:
             proc = subprocess.run(
                 [sys.executable, str(store), "search", ident, "--json"],
                 capture_output=True, text=True, timeout=15,
             )
-            if proc.returncode == 0:
-                for rec in (json.loads(proc.stdout or "[]") or []):
-                    if not isinstance(rec, dict):
-                        continue
-                    tid = str(rec.get("tracking_id") or "").strip()
-                    name = str(rec.get("display_name") or rec.get("name") or "").strip()
+            if proc.returncode != 0:
+                failure = f"identity lookup exited {proc.returncode}"
+            else:
+                # `search --json` answers with a list of session rows; [] is a real "none". A
+                # blank reply, null, an object, a string or a non-row item is not an answer,
+                # and used to pass for [] (Quire, r1 review). The reply text is not quoted.
+                try:
+                    rows = json.loads(proc.stdout) if proc.stdout.strip() else None
+                except ValueError:
+                    rows = None
+                if not isinstance(rows, list) or not all(_is_session_row(r) for r in rows):
+                    failure = "identity lookup gave an unreadable reply"
+                    rows = []
+                for rec in rows:
+                    tid = rec["tracking_id"].strip()
+                    name = (rec.get("display_name") or rec.get("name") or "").strip()
                     if key in (tid.lower(), name.lower()):
                         out.extend([x for x in (tid, name) if x])
-    except Exception:  # noqa: BLE001 - identity lookup must never break commenting
+    except Exception as e:  # noqa: BLE001 - identity lookup must never break commenting
         out = []
+        failure = f"identity lookup failed: {type(e).__name__}: {e}"[:200]
+    if failure:
+        if key not in _IDENTITY_LOOKUP_FAILED:
+            print(f"todo_mgr: {failure} for {ident!r} - self-notification exclusion is DEGRADED",
+                  file=sys.stderr)
+        _IDENTITY_LOOKUP_FAILED[key] = failure
+    # A failure is cached for this run too, so one name is looked up at most once per run
+    # (a hung store costs one timeout per distinct name, never a repeat of the same name);
+    # _IDENTITY_LOOKUP_FAILED keeps it from reading as an answer.
     _IDENTITY_ALIAS_CACHE[key] = out
     return out
+
+
+def _is_session_row(row) -> bool:
+    """A registry `search --json` row this code can use: a non-empty string tracking_id, and
+    display_name / name, when present, a string or null. Anything else (an empty object, an error
+    object, a number where a name belongs) is not a session row, and the whole reply is rejected
+    rather than coerced with str() (Quire, r2 review)."""
+    if not isinstance(row, dict):
+        return False
+    tid = row.get("tracking_id")
+    if not isinstance(tid, str) or not tid.strip():
+        return False
+    return all(row.get(k) is None or isinstance(row.get(k), str) for k in ("display_name", "name"))
+
+
+def _self_exclusion_problem(commenter: str, recipients: list[str]) -> str:
+    """Why the commenter could not be reliably told apart from these recipients, or "".
+
+    todo_1757 (Quire's caveats on todo_1108). Any of these means a recipient who IS the commenter
+    may be notified of their own comment: the commenter is unidentified, a lookup of the
+    commenter's names failed, or a lookup of a remaining recipient's names failed, so that
+    comparison was never really made. Every recipient is still notified rather than dropped: a
+    lost notification is the worse failure (todo_0738). This only makes the gap visible.
+    """
+    actor = (commenter or "").strip()
+    if not actor or actor.lower() == "unknown":
+        return "the commenter is unidentified, so they cannot be told apart from an assignee"
+
+    def failures(value):
+        return sorted({why for a in _identity_aliases(value)
+                       for why in [_IDENTITY_LOOKUP_FAILED.get(a, "")] if why})
+
+    parts = []
+    mine = failures(actor)
+    if mine:
+        parts.append(f"looking up the commenter's other names failed ({'; '.join(mine)})")
+    for uri in recipients:
+        theirs = failures(uri)
+        if theirs:
+            parts.append(f"looking up {uri}'s other names failed ({'; '.join(theirs)})")
+    return "; ".join(parts)
 
 
 def _notify_root_ok() -> tuple[bool, str]:
@@ -2627,12 +2696,14 @@ def ops_comment(identifier: str, text: str, session: str = "",
     # lesson). The comment is already recorded above: a notification failure must
     # never lose the comment, only be reported. (todo_0738)
     recipients = _comment_recipients(todos.get(path), actor)
+    degraded = _self_exclusion_problem(actor, recipients) if recipients else ""
+    extra = {"self_exclusion_degraded": degraded} if degraded else {}
     root_ok, _why = _notify_root_ok()
     if wait or not recipients or not root_ok:
         notify = _notify_comment(path.name, recipients, text, actor, cid)
         if recipients:
             _record_notify(path, cid, {"state": "done", **notify})
-        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify}
+        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify, **extra}
     # Answer now; the nudges take ~8 s per idle recipient, one after another
     # (todo_1631), which held this reply for 22-65 s and made the app kill a
     # comment it had already saved.
@@ -2646,8 +2717,8 @@ def ops_comment(identifier: str, text: str, session: str = "",
                   "failed": [{"to": r, "error": f"notifier could not start: {e}"[:200]}
                              for r in recipients]}
         _record_notify(path, cid, {"state": "done", **notify})
-        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify}
-    return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": pending}
+        return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": notify, **extra}
+    return {"success": True, "todo_id": path.name, "comment_id": cid, "notify": pending, **extra}
 
 
 def _record_notify(path: Path, cid: str, record: dict) -> None:
@@ -4444,6 +4515,9 @@ def cmd_comment(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path])
         return c(f"Comment {result['comment_id']} is already on {result['todo_id']}; "
                  "not added again.", Colors.GREEN)
     lines = [c(f"Comment added to {result['todo_id']} ({result['comment_id']})", Colors.GREEN)]
+    if result.get("self_exclusion_degraded"):   # todo_1757
+        lines.append(c(f"  ⚠ You may be notified of your own comment: "
+                       f"{result['self_exclusion_degraded']}.", Colors.YELLOW))
     n = result.get("notify") or {}
     if n.get("state") == "pending":
         who = ", ".join(n.get("recipients") or [])
