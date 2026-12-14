@@ -3547,9 +3547,10 @@ def ops_complete(identifier: str, override: str = "") -> dict:
         active_children = sorted(
             t.name for p, t in todos.items()
             if p != path and path in p.parents and t.status not in ("Done", "Cancelled"))
-        # A child todo whose files don't load (no status file, todo_1677's damaged case) is not in
-        # `todos`, so the status check above can't see it. Moving it is just as stranding: refuse
-        # for any todo folder inside this one that didn't load. (Throughline, r1 review)
+        # A todo folder inside this one that load_todos() did not return is invisible to the status
+        # check above, and moving it is just as stranding: refuse for it too (Throughline, r1 review).
+        # Since todo_0187 a folder with no status file loads as Triaging and is caught above, so this
+        # is the backstop for any folder load_todos() still skips.
         active_children += sorted(
             d.name for d in _candidate_todo_dirs(under=path) if d != path and d not in todos)
         if active_children:

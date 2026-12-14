@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -98,9 +99,9 @@ class CompleteWithChildrenTests(unittest.TestCase):
         self.assertIn("completed", done["moved_to"])
         self.assertEqual(self.ok(self.run_json("list"))["count"], 0)
 
-    def test_a_child_that_fails_to_load_still_refuses(self):
-        # Throughline, r1 review: a child with no status file isn't a loaded todo, so the status
-        # check alone would carry it into completed/.
+    def test_a_child_with_no_status_file_still_refuses(self):
+        # Since todo_0187 a folder with no status file loads as Triaging, so the status check
+        # refuses it. The backstop for a folder load_todos() skips is pinned in-process below.
         self.ok(self.complete(self.grandchild))
         self.ok(self.run_json("status", "--id", self.child, "--status", "Cancelled",
                               "--override", "test"))
@@ -112,6 +113,41 @@ class CompleteWithChildrenTests(unittest.TestCase):
         self.assertEqual(payload.get("code"), "ACTIVE_CHILDREN")
         self.assertEqual(payload["active_children"], ["todo_0999_damaged_child"])
         self.assertTrue(damaged.exists())
+
+    def test_a_done_child_left_in_place_lets_the_parent_complete(self):
+        # Done is finished even when the child stays inside the parent (status, not `complete`).
+        # Without this, nothing failed if Done stopped counting as finished (Throughline, testing).
+        for ident in (self.grandchild, self.child):
+            self.ok(self.run_json("status", "--id", ident, "--status", "Done", "--override", "test"))
+        done = self.ok(self.complete(self.parent))
+        self.assertIn("completed", done["moved_to"])
+
+    def test_a_child_folder_load_todos_skips_still_refuses(self):
+        # The backstop itself (Throughline, testing review): a todo folder inside the parent that
+        # load_todos() doesn't return. Run in-process so load_todos can drop exactly that folder.
+        for ident in (self.grandchild, self.child):
+            self.ok(self.run_json("status", "--id", ident, "--status", "Done", "--override", "test"))
+        sys.path.insert(0, str(HERE))
+        sys.path.insert(0, str(PYLIB))
+        import todo_mgr as tm
+        old_root = tm.CURRENT_ROOT
+        real_load = tm.load_todos
+        try:
+            tm.set_current_root(self.root)
+            child_dir = next(self.root.rglob(self.child + "_*"))
+
+            def load_without_child(*a, **k):
+                # by folder name: the store holds resolved paths (/private/var/... on macOS)
+                return {p: t for p, t in real_load(*a, **k).items() if p.name != child_dir.name}
+
+            with mock.patch.object(tm, "load_todos", load_without_child):
+                result = tm.ops_complete(self.parent, override="test")
+            self.assertFalse(result["success"], result)
+            self.assertEqual(result.get("code"), "ACTIVE_CHILDREN")
+            self.assertEqual(result["active_children"], [child_dir.name])
+            self.assertTrue(child_dir.exists())
+        finally:
+            tm.set_current_root(old_root)
 
     def test_a_todo_without_children_completes_as_before(self):
         self.ok(self.complete(self.grandchild))
