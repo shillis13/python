@@ -305,3 +305,296 @@ def allocate_column_widths(
     # Any final leftover goes to highest-mass columns still below natural.
     grow(remaining, list(natural))
     return widths
+
+
+# A column whose typical text is much wider than its clean wrap width is elastic:
+# spare budget goes there (prose) instead of unwrapping short structured columns
+# such as date-times.  15 is enough to tell a datetime (about +9..+11) from a
+# sentence (about +40 or more).
+_ELASTIC_GAP = 15
+# Keep a short label on one line when that costs only a few columns.
+_COMFORT_SLACK = 4
+# How far above the atomic token width to search for a two-line wrap.
+_COMFORT_SEARCH = 8
+_MIN_COLUMN_WIDTH = 3
+_LETTER_RUN = 4
+
+
+def _median_int(values: list[int]) -> int:
+    ordered = sorted(values)
+    result = ordered[len(ordered) // 2]
+    return result
+
+
+def _atomic_token_width(token: str) -> int:
+    """Widest piece of ``token`` after clean splits.
+
+    Backtick spans stay whole.  Snake-case and letter-hyphen compounds may
+    split on the separator.  A trailing punctuation mark may split off a word.
+    Dates and times have no letter runs, so they stay whole.
+    """
+    result = display_width(token)
+    if len(token) >= 2 and token.startswith('`') and token.endswith('`'):
+        return result
+
+    runs = []
+    index = 0
+    length = len(token)
+    while index < length:
+        if token[index].isalpha():
+            end = index + 1
+            while end < length and token[end].isalpha():
+                end += 1
+            runs.append((index, end))
+            index = end
+        else:
+            index += 1
+
+    cuts = []
+    for left, right in zip(runs, runs[1:]):
+        left_len = left[1] - left[0]
+        right_len = right[1] - right[0]
+        if left_len < _LETTER_RUN or right_len < _LETTER_RUN:
+            continue
+        gap = token[left[1]:right[0]]
+        if gap == '' or any(ch.isdigit() for ch in gap):
+            continue
+        cuts.append(right[0])
+
+    if runs:
+        last = runs[-1]
+        tail = token[last[1]:]
+        word_len = last[1] - last[0]
+        if tail and word_len >= _LETTER_RUN and not any(ch.isalnum() for ch in tail):
+            cuts.append(last[1])
+
+    if not cuts:
+        return result
+
+    pieces = []
+    prev = 0
+    for cut in sorted(set(cuts)):
+        if cut > prev:
+            pieces.append(token[prev:cut])
+            prev = cut
+    if prev < length:
+        pieces.append(token[prev:])
+
+    widest = 0
+    for piece in pieces:
+        if piece:
+            piece_width = display_width(piece)
+            if piece_width > widest:
+                widest = piece_width
+    if widest > 0:
+        result = widest
+    return result
+
+
+def _cell_inner(text: str, bold: bool) -> tuple[str, int]:
+    stripped = text.strip()
+    inner = stripped
+    marker = 0
+    if stripped and (bold or is_bold_cell(stripped)):
+        marker = BOLD_MARKER_WIDTH
+        if is_bold_cell(stripped):
+            inner = stripped[2:-2]
+    return inner, marker
+
+
+def _atomic_cell_width(text: str, bold: bool) -> int:
+    inner, marker = _cell_inner(text, bold)
+    result = 1
+    if not inner:
+        return result
+    for line in expand_cell_newlines(inner):
+        tokens = re.findall(r'`[^`]+`|\S+', line)
+        for token in tokens:
+            token_width = _atomic_token_width(token) + marker
+            if token_width > result:
+                result = token_width
+    return result
+
+
+def _natural_cell_width(text: str, bold: bool) -> int:
+    stripped = text.strip()
+    result = 0
+    if not stripped:
+        return result
+    if bold or is_bold_cell(stripped):
+        if is_bold_cell(stripped):
+            result = cell_natural_width(stripped)
+        else:
+            result = bold_cell_width(stripped)
+    else:
+        result = cell_natural_width(stripped)
+    return result
+
+
+def _rendered_cell(text: str, bold: bool) -> str:
+    stripped = text.strip()
+    result = stripped
+    if bold and stripped and not is_bold_cell(stripped):
+        result = f'**{stripped}**'
+    return result
+
+
+def _comfortable_cell_width(text: str, bold: bool) -> int:
+    """Smallest readable width for one cell.
+
+    Short labels stay on one line.  Longer cells stop at the first width that
+    wraps into two lines, and only within a few columns of the atomic token,
+    so a paragraph does not raise the column floor to half its natural width.
+    """
+    atomic = _atomic_cell_width(text, bold)
+    natural = _natural_cell_width(text, bold)
+    result = atomic
+    if natural > atomic:
+        if natural <= atomic + _COMFORT_SLACK:
+            result = natural
+        else:
+            rendered = _rendered_cell(text, bold)
+            limit = min(natural, atomic + _COMFORT_SEARCH)
+            width = atomic
+            while width <= limit:
+                lines = wrap_cell(rendered, width)
+                if len(lines) <= 2:
+                    result = width
+                    break
+                width += 1
+    return result
+
+
+def _typical_indexes(widths: list[int]) -> list[int]:
+    """Drop a rare cell that is far wider than the rest of its column."""
+    indexes = list(range(len(widths)))
+    result = indexes
+    count = len(widths)
+    if count >= 4:
+        median = _median_int(widths)
+        threshold = max(median * 2, median + 15)
+        big = [i for i in indexes if widths[i] > threshold]
+        rare = len(big) <= max(1, count // 5)
+        if big and rare:
+            kept = [i for i in indexes if i not in big]
+            if kept:
+                result = kept
+    return result
+
+
+def _column_fit_stats(rows: list[list[str]]) -> tuple[list[int], list[int], list[int], list[int], list[bool]]:
+    """Per-column atomic floor, comfortable width, cap, mass, and elastic flag."""
+    num_cols = len(rows[0])
+    atomics = []
+    comforts = []
+    caps = []
+    masses = []
+    elastic = []
+    for col in range(num_cols):
+        populated = []
+        for row in rows[1:]:
+            cell = row[col] if col < len(row) else ''
+            if cell.strip():
+                populated.append(cell)
+        naturals = [_natural_cell_width(cell, False) for cell in populated]
+        chosen = _typical_indexes(naturals)
+        typical = [populated[i] for i in chosen]
+
+        atomic = _MIN_COLUMN_WIDTH
+        comfort = _MIN_COLUMN_WIDTH
+        cap = _MIN_COLUMN_WIDTH
+        mass = 0
+
+        header = rows[0][col] if col < len(rows[0]) else ''
+        cells = [(header, True)]
+        for cell in typical:
+            cells.append((cell, False))
+        for cell, bold in cells:
+            cell_atomic = _atomic_cell_width(cell, bold)
+            cell_comfort = _comfortable_cell_width(cell, bold)
+            cell_natural = _natural_cell_width(cell, bold)
+            if cell_atomic > atomic:
+                atomic = cell_atomic
+            if cell_comfort > comfort:
+                comfort = cell_comfort
+            if cell_natural > cap:
+                cap = cell_natural
+            mass += max(cell_natural, 1)
+
+        if comfort < atomic:
+            comfort = atomic
+        if cap < comfort:
+            cap = comfort
+        atomics.append(atomic)
+        comforts.append(comfort)
+        caps.append(cap)
+        masses.append(mass)
+        elastic.append(cap >= comfort + _ELASTIC_GAP)
+    return atomics, comforts, caps, masses, elastic
+
+
+def _grow_widths(widths: list[int], targets: list[int], masses: list[int], remaining: int) -> int:
+    """Give one column at a time to the highest-mass column still under target."""
+    num_cols = len(widths)
+    while remaining > 0:
+        best = -1
+        for index in range(num_cols):
+            if widths[index] >= targets[index]:
+                continue
+            if best < 0:
+                best = index
+                continue
+            if masses[index] > masses[best]:
+                best = index
+            elif masses[index] == masses[best]:
+                gap = targets[index] - widths[index]
+                best_gap = targets[best] - widths[best]
+                if gap > best_gap:
+                    best = index
+        if best < 0:
+            break
+        widths[best] += 1
+        remaining -= 1
+    return remaining
+
+
+def fit_columns_within_width(rows: list[list[str]], max_width: int) -> list[int]:
+    """Choose column widths that stay inside ``max_width`` when wrapping can do it.
+
+    Used when the natural-width allocator would run past the budget.  Rare
+    outlier cells do not set the floor.  Date-times and other short structured
+    columns stop at a clean wrap (date on one line, time on the next) so the
+    spare columns go to high-mass prose.  A column of backtick tokens keeps
+    those tokens intact.  The table may still exceed ``max_width`` when the
+    atomic floors themselves do not fit.
+    """
+    result: list[int] = []
+    if rows and rows[0]:
+        atomics, comforts, caps, masses, elastic = _column_fit_stats(rows)
+        num_cols = len(atomics)
+        overhead = 3 * num_cols + 1
+        available = max_width - overhead
+        if available < num_cols:
+            result = list(atomics)
+        elif sum(comforts) <= available:
+            result = list(comforts)
+            targets = []
+            for index in range(num_cols):
+                if elastic[index]:
+                    targets.append(caps[index])
+                else:
+                    targets.append(result[index])
+            _grow_widths(result, targets, masses, available - sum(result))
+        elif sum(atomics) <= available:
+            result = list(atomics)
+            _grow_widths(result, list(comforts), masses, available - sum(result))
+            targets = []
+            for index in range(num_cols):
+                if elastic[index]:
+                    targets.append(caps[index])
+                else:
+                    targets.append(result[index])
+            _grow_widths(result, targets, masses, available - sum(result))
+        else:
+            result = list(atomics)
+    return result

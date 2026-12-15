@@ -119,6 +119,52 @@ def test_new_test_table_description_is_widest_column() -> None:
     assert display_width(next(l for l in rendered.splitlines() if l.startswith("┌"))) <= 160
 
 
+def _section_box(text: str, heading_prefix: str) -> str:
+    """Return the first box-drawing table under a heading."""
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("## ") and line[3:].startswith(heading_prefix):
+            start = index + 1
+            break
+    assert start is not None, f"heading starting with {heading_prefix!r} not found"
+    for index in range(start, len(lines)):
+        if not lines[index].startswith("┌"):
+            continue
+        block = []
+        for line in lines[index:]:
+            if line.startswith(("┌", "│", "├", "└")):
+                block.append(line)
+                if line.startswith("└"):
+                    return "\n".join(block) + "\n"
+            elif block:
+                break
+    raise AssertionError(f"no box table under {heading_prefix!r}")
+
+
+def test_datetime_columns_wrap_to_free_prose() -> None:
+    """Date-times wrap so a 9-column log table fits and prose keeps the slack."""
+    source = Path(__file__).with_name("test_tables.md").read_text()
+    rendered = reformat_file_tables(source, width=150)
+    table = _section_box(rendered, "17. Table needs to wrap")
+
+    _assert_aligned_and_within_width(table, 150)
+    # Request ids stay intact.  The date and the clock wrap onto separate lines,
+    # and the clock keeps its zone on the same line at this width.
+    assert "`req_000Fake01RowNotReal7x01Q`" in table
+    assert "2031-03-04 08:12:09" not in table
+    assert "13:12:09 UTC" in table
+
+    header = next(line for line in table.splitlines() if "Request ID" in line)
+    widths = _content_widths(header)
+    local_time = widths[1]
+    what_happened = widths[6]
+    doing = widths[8]
+    assert local_time <= 12
+    assert doing > local_time
+    assert doing > what_happened
+
+
 def test_display_width_counts_emoji_as_double() -> None:
     assert display_width("✅") == 2
     assert display_width("❌") == 2

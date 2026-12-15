@@ -188,3 +188,34 @@ And here is trailing text after the last table. This paragraph should survive in
 | 10 | **self**_add_summary_plan | A session stages its own Summary Plan | — | ❌ **does not exist** | — | — |
 | 11 | **self**_summarize | A session summarizes its own Turns | — | ❌ **does not exist** | — | — |
 | 12 | **self**_archive | A session archives its own Turns | — | ❌ **does not exist** | — | — |
+
+
+## 17. Table needs to wrap some shorter columns (e.g., date-time stamps) to produce room for wider columns
+
+### Example of how the data below might be formatted for 150 chars width
+# | # | Local time | UTC          | Session | Model      | Category     | What happened | Request ID(s)                  | What the session was     |
+# |   |            |              |         |            |              |             d |                                | doing                    |
+# |---|------------|--------------|---------|------------|--------------|---------------|--------------------------------|--------------------------|
+# | 1 | 2031-03-04 | 2031-03-04   | Walnut  | Canvas 2.1 | none entered | label used;   | `req_000Fake01RowNotReal7x01Q` | Walnut was rearranging   |
+# |   | 08:12:09   | 13:12:09 UTC |         |            |              | order delayed |                                | the March 4 window       |
+# |   |            |              |         |            |              |               |                                | display after receiving  |
+# |   |            |              |         |            |              |               |                                | colour-matched samples   |
+# |   |            |              |         |            |              |               |                                | of fabric.               |
+
+
+| # | Local time | UTC | Session | Model | Category | What happened | Request ID(s) | What the session was doing |
+|---:|---|---|---|---|---|---|---|---|
+| 1 | 2031-03-04 08:12:09 | 2031-03-04 13:12:09 UTC | Walnut | Canvas 2.1 | none entered | label used; order delayed | `req_000Fake01RowNotReal7x01Q` | Walnut was rearranging the March 4 window display after receiving colour-matched samples of fabric. |
+| 2 | 2031-03-04 08:12:16 | 2031-03-04 13:12:16 UTC | Walnut | Canvas 2.1 | other | swapped for a spare crate | `req_000Fake02RowNotReal7x02Q` | Walnut was counting jars for the March 4 weekly pantry-stock sheet. |
+`req_000Fake03RowNotReal7x03Q` | Juniper was attempting to repaint the garden bench in pale green. |
+| 5 | 2031-03-04 09:41:55 | 2031-03-04 14:41:55 UTC | Juniper | Reed 4.0 | inventory_correction | swapped for a spare crate; order delayed; siren heard | `req_000Fake05RowNotReal7x05Q` | Juniper was attempting to copy the seed-order totals onto a card after the first pencil had snapped. |
+| 8 | 2031-03-04 09:58:31 | 2031-03-04 14:58:31 UTC | Juniper | Reed 4.0 | none entered | label used; order delayed | `req_000Fake08RowNotReal7x08Q` | Juniper was comparing a borrowed weather-station logbook against the greenhouse-vent repair schedule. |
+| 12 | 2031-03-04 21:07:26 | 2031-03-05 02:07:26 UTC | Juniper | Reed 4.0 | none entered | label used; order delayed | `req_000Fake12RowNotReal7x12Q` | Juniper was suggesting which shelf to clear after the pattern-preserving stencil still left a smudged border. |
+| 13 | 2031-03-04 21:09:44 | 2031-03-05 02:09:44 UTC | Juniper | Reed 4.0 | inventory_correction | swapped for a spare crate; order delayed; siren heard | `req_000Fake13RowNotReal7x13Q` | Juniper was checking whether damp packing paper affected the crispness of biscuits after refrigeration. |
+| 14 | 2031-03-05 08:12:20 | 2031-03-05 13:12:20 UTC | Walnut | Canvas 2.1 | none entered | label used; order delayed | `req_000Fake14RowNotReal7x14Q` | Walnut was writing the March 5 notice about market stalls, parking places, and a lost-property table. |
+| 17 | 2031-03-07 03:36:48 | 2031-03-07 08:36:48 UTC | Marigold | Reed 4.0 | inventory_correction | label used; order delayed | `req_000Fake17RowNotReal7x17Q` | Marigold had started that puzzle and was called away while sorting the blue edge pieces. |
+| 29 | 2031-03-12 08:27:33 | 2031-03-12 13:27:33 UTC | Juniper | Reed 4.0 | inventory_correction | label used; order delayed | `req_000Fake29RowNotReal7x29Q` | Juniper was searching recipe cards for that plum cake when the kitchen timer was set off. |
+| 46 | 2031-03-16 08:12:09 | 2031-03-16 13:12:09 UTC | Walnut | Canvas 2.1 | other | label used; order delayed | `req_000Fake46RowNotReal7x46Q` | Walnut was labelling the 16 March parcel and was interrupted by that knock. |
+| 64 | 2031-03-26 09:24:02 | 2031-03-26 14:24:02 UTC | Juniper | Reed 4.0 | inventory_correction | swapped for a spare crate; siren heard | `req_000Fake64RowNotReal7x64Q` | After that phone call, Juniper continued the aisle_0042 count and the next pallet was returned before any label printed. |
+| 67 | 2031-03-26 09:29:47 | 2031-03-26 14:29:47 UTC | Juniper | Reed 4.0 | inventory_correction | swapped for a spare crate; order delayed; siren heard | `req_000Fake67RowNotReal7x67Q` | After the short garden hose sprang a leak, Juniper tried to water the same seedlings with a can. |
+| 73 | 2031-03-26 09:33:15 | 2031-03-26 14:33:15 UTC | Juniper | Reed 4.0 | inventory_correction | swapped for a spare crate; label used; siren heard | `req_000Fake73RowNotReal7x73Q` | The second delivery for that shelf was returned with no packing slip attached. |

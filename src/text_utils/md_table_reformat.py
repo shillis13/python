@@ -23,7 +23,7 @@ from standard_colors import c, command_style, error, format_help, value
 from md_table_reformat_shared import (
     cell_natural_width, is_bold_cell, bold_cell_width,
     min_rendered_cell_width, wrap_cell, column_content_mass,
-    allocate_column_widths, pad_to_display_width,
+    allocate_column_widths, pad_to_display_width, fit_columns_within_width,
 )
 
 def print_help() -> None:
@@ -294,6 +294,15 @@ def render_table(headers, data_rows, max_width, separator_after):
     col_widths = allocate_column_widths(
         natural, min_widths, masses, max_width, overhead, soft_mins=soft_mins
     )
+    # Natural widths can overshoot when one stray cell, or a column of
+    # date-times, locks the budget.  Refit from the cells so short columns
+    # wrap and the table stays inside max_width when that is possible.
+    if max_width > 0 and sum(col_widths) + overhead > max_width:
+        fitted = fit_columns_within_width(all_rows, max_width)
+        fitted_total = sum(fitted) + overhead
+        current_total = sum(col_widths) + overhead
+        if fitted and (fitted_total <= max_width or fitted_total < current_total):
+            col_widths = fitted
 
     def hline(left, mid, right, fill='─'):
         segs = [fill * (w + 2) for w in col_widths]
