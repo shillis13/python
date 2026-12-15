@@ -1650,7 +1650,8 @@ def read_history(todo_dir: Path) -> list[dict]:
 # todo_1666 adds "assign" and "reviewer": owner and reviewer changes are events, not statuses.
 # Pseudo kinds are always lowercase; real statuses start with a capital. The app's history
 # reader (todo-updates.ts, todo_1666 app half) relies on that, so keep any new kind lowercase.
-_PSEUDO_STATUSES = frozenset({"comment", "notify", "move", "assign", "reviewer"})
+# todo_1398 adds "section": an --override that let a section replace discard most of its content.
+_PSEUDO_STATUSES = frozenset({"comment", "notify", "move", "assign", "reviewer", "section"})
 
 
 def _status_entries(hist: list[dict]) -> list[dict]:
@@ -3467,6 +3468,8 @@ def ops_update(
     identifier: str,
     section: str,
     content: str,
+    mode: str = "replace",
+    override: str = "",
 ) -> dict:
     """Update a section in a todo's notes.md.
 
@@ -3474,6 +3477,8 @@ def ops_update(
         identifier: Todo ID, number, or reference code
         section: Section heading (without ##), e.g. 'Description', 'Notes'
         content: New content for the section (replaces existing content)
+        mode: "replace" (default) or "append" (add to the section — todo_1398).
+        override: reason to bypass the todo_1398 destructive-replace guard (logged).
 
     Returns:
         Result dict with success status
@@ -3489,13 +3494,14 @@ def ops_update(
 
         # update_notes_section takes the lock itself — the rule lives at the
         # primitive so no caller can route around it.
-        update_notes_section(notes_path, section, content)
+        update_notes_section(notes_path, section, content, mode=mode, override=override)
 
         return {
             "success": True,
             "todo_id": target.name,
             "section": section,
-            "message": f"Updated section '{section}' in {target.name}",
+            "mode": mode,
+            "message": f"{'Appended to' if mode == 'append' else 'Updated'} section '{section}' in {target.name}",
         }
     except (ValueError, OSError) as e:
         return {"success": False, "error": str(e)}
@@ -4665,12 +4671,15 @@ def _migrate_backfill_origin(todo_dir: Path, dry_run: bool,
                              fallback_ts: str = '') -> str:
     """Backfill origin.yml created_at. Returns a note describing the action.
 
-    created_at source order: history.log line-1 timestamp, then `fallback_ts`
+    created_at source order: the first history.log line's timestamp, then `fallback_ts`
     (typically the notes `**Created:**` date). origin.yml is created if absent
     (source: unknown). Existing origin fields are never overwritten.
+
+    A "section" line (todo_1398 override) is skipped: on a legacy todo with no history it can be
+    the log's first line, and it says nothing about when the todo was created.
     """
     origin = read_origin(todo_dir)
-    hist = read_history(todo_dir)
+    hist = [e for e in read_history(todo_dir) if e.get("status") != "section"]
     created = (hist[0]['ts'] if hist else '') or fallback_ts
     src = 'history' if hist else ('notes' if fallback_ts else 'n/a')
     origin_file = todo_dir / 'origin.yml'
@@ -5880,7 +5889,84 @@ def _detect_full_document_injection(section: str, new_content: str) -> str | Non
     return None
 
 
-def update_notes_section(notes_path: Path, section: str, new_content: str) -> None:
+class DestructiveReplaceError(ValueError):
+    """Raised when a REPLACE would erase most of an existing section's accumulated content (todo_1398).
+
+    `update(section=...)` replaces a section; on a long-lived section a replace that looks like "add my
+    findings" silently destroys prior content (Hardy's hazard). A ValueError subclass so ops_update's
+    existing except-clause turns it into a clean {"success": False}. Only raised in ENFORCE mode
+    (TODO_1398_ENFORCE); warn-only (default) logs and proceeds. `--append` / `--override` avoid it.
+    """
+
+
+def _replace_guard_enabled() -> bool:
+    """Whether todo_1398's destructive-replace guard actually REFUSES (enforce) vs WARN-ONLY (default).
+
+    Its OWN flag, separate from TODO_0718_ENFORCE: todo_mgr is live-on-save, so the guard must not refuse
+    anyone before PianoMan flips it on. Default (unset) = warn-only: log the would-be refusal, allow the
+    replace. Set TODO_1398_ENFORCE=1 (or true/yes/on) to enforce. Read per-call.
+    """
+    return os.environ.get("TODO_1398_ENFORCE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _replace_refuse_log_path() -> Path:
+    """Central warn-log for todo_1398 would-be destructive-replace refusals (beside the todos root)."""
+    return Path(CURRENT_ROOT) / ".todo_1398_would_refuse.log"
+
+
+def _log_would_refuse_replace(todo_dir, section: str, reason: str) -> None:
+    """Append one WOULD-REFUSE-REPLACE line for the warn-mode evidence window. Never raises."""
+    try:
+        line = (f"{now_local_iso()} | WOULD-REFUSE-REPLACE | {Path(todo_dir).name} | "
+                f"{section} | {current_session()} | {reason}")
+        with _replace_refuse_log_path().open("a") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+# todo_1398 thresholds (Hamilton 2026-11-02): refuse a replace that discards MORE THAN HALF of the existing
+# section AND MORE THAN 200 bytes. BOTH required, so small sections and small edits are never blocked.
+_REPLACE_MIN_DISCARD_BYTES = 200
+_REPLACE_MAX_DISCARD_FRACTION = 0.5
+
+
+def _destructive_replace_reason(old_body: str, new_content: str) -> str | None:
+    """Return a reason if replacing `old_body` with `new_content` is destructive (todo_1398), else None.
+
+    Destructive = the net shrinkage (old bytes − new bytes, in UTF-8) is BOTH > 200 bytes AND > half of the
+    old section. Growth or a similar-size edit is never destructive; a small section (discard <= 200) is exempt.
+    """
+    old_n, new_n = (len((t or "").encode("utf-8")) for t in (old_body, new_content))
+    discarded = old_n - new_n
+    if discarded > _REPLACE_MIN_DISCARD_BYTES and discarded > old_n * _REPLACE_MAX_DISCARD_FRACTION:
+        pct = (discarded * 100 // old_n) if old_n else 0
+        return (f"replace would discard {discarded} bytes ({pct}% of the {old_n}-byte '{{section}}' section); "
+                f"use --append to add to it, or --override \"<reason>\" to replace anyway")
+    return None
+
+
+def _append_problem(front: str, start: int, level: int) -> str | None:
+    """Why appended text would not stay inside its section, or None (todo_1398).
+
+    `front` is the document up to and including the section after the append; its heading is line `start`,
+    at `level`. Two things would put text where the section's readers can't see it: a heading at or above
+    that level, which ends the section early, and a code fence left open, which swallows every heading
+    after it. Checked on the result, through the same scan the getter uses, so the two always agree.
+    """
+    probe = front.splitlines() + ["## probe"]
+    heads = [(i, lvl, title) for i, lvl, title in _structural_heading_lines(probe) if i >= start]
+    if not heads or heads[0][0] != start or heads[-1][0] != len(probe) - 1:
+        return "a code fence would be left open, hiding the sections after it; close the fence"
+    for _i, lvl, title in heads[1:-1]:
+        if lvl <= level:
+            return (f"the heading '{'#' * lvl} {title}' would end the section, so the text would not be in it; "
+                    f"use a deeper heading ({'#' * (level + 1)}) or update that section by name")
+    return None
+
+
+def update_notes_section(notes_path: Path, section: str, new_content: str, *,
+                         mode: str = "replace", override: str = "") -> None:
     """Update a section in notes.md.
 
     Handles both legacy flat `## Section` headings and the subtab-convention
@@ -5893,13 +5979,24 @@ def update_notes_section(notes_path: Path, section: str, new_content: str) -> No
         notes_path: Path to the notes.md file.
         section: Section heading (without leading #'s) to update.
         new_content: New content for the section.
+        mode: "replace" (default) overwrites the section body; "append" adds new_content after the existing
+            body (todo_1398 — the non-breaking verb for "add my findings"). Default stays replace.
+        override: a reason that bypasses the todo_1398 destructive-replace guard. When the guard would have
+            fired, the reason is recorded in history.log BEFORE the write; if it can't be, nothing is written.
 
     Raises:
+        ValueError: if mode is neither "replace" nor "append" (a misspelled append must not replace), an
+            override's history line could not be written, or appended text would not stay in the section
+            (_append_problem). Raised before the write.
         RecursiveNotesInjectionError: if new_content is a whole rendered notes document (todo_1074).
             Raised BEFORE the lock/read/write, so the file is preserved byte-for-byte. This is the
             single write chokepoint every update path funnels through, so the guard cannot be routed
             around.
+        DestructiveReplaceError: in ENFORCE mode, if a replace would erase most of the section (todo_1398).
+            Raised before the write, so the file is preserved.
     """
+    if mode not in ("replace", "append"):
+        raise ValueError(f"unknown section mode {mode!r}: use 'replace' or 'append'")
     reason = _detect_full_document_injection(section, new_content)
     if reason is not None:
         raise RecursiveNotesInjectionError(reason)
@@ -5926,9 +6023,39 @@ def update_notes_section(notes_path: Path, section: str, new_content: str) -> No
                 if idx > start and lvl <= level:
                     end = idx
                     break
-            new_lines = (lines[:start + 1] + ["", new_content, ""] + lines[end:])
+            # Existing body (todo_1398): trim surrounding blank lines, like extract_section_body.
+            body_lines = lines[start + 1:end]
+            while body_lines and not body_lines[0].strip():
+                body_lines.pop(0)
+            while body_lines and not body_lines[-1].strip():
+                body_lines.pop()
+            old_body = "\n".join(body_lines)
+
+            if mode == "append":
+                effective = (old_body + "\n\n" + new_content) if old_body.strip() else new_content
+            else:
+                effective = new_content
+                ovr = str(override or "").strip()
+                dr = _destructive_replace_reason(old_body, new_content)
+                if dr:
+                    dr = dr.replace("{section}", section)
+                    if ovr:
+                        # The override's whole point is its audit trail, so no line means no write (as for
+                        # the reviewer override, todo_1421 F4).
+                        if not append_history(notes_path.parent, "section",
+                                              note=f"OVERRIDE: {ovr} | replace of '{section}', discarding "
+                                                   f"most of it"):
+                            raise ValueError("the override could not be recorded in history.log, so nothing "
+                                             "was changed")
+                    elif _replace_guard_enabled():
+                        raise DestructiveReplaceError(dr)              # enforce: refuse (file preserved)
+                    else:
+                        _log_would_refuse_replace(notes_path.parent, section, dr)   # warn-only: record, allow
+
+            new_lines = (lines[:start + 1] + ["", effective, ""] + lines[end:])
+            front_len = start + 4
         else:
-            # Section didn't exist — append it (as a `### ` subtab section when a `## Contents` exists).
+            # Section didn't exist — no old body to protect; append/replace are equivalent. Create it.
             # A file with no `##` heading at all (a new todo is just its title, todo_1451) starts its
             # Contents subtab here, so sections never fall back to the legacy flat layout.
             if not has_contents and not any(lvl == 2 for _, lvl, _t in headings):
@@ -5936,6 +6063,14 @@ def update_notes_section(notes_path: Path, section: str, new_content: str) -> No
             else:
                 new_lines = lines + ["", f"### {section}" if has_contents else f"## {section}",
                                      "", new_content, ""]
+            front_len = len(new_lines)
+            start = front_len - 4
+            level = new_lines[start].index(" ")
+
+        if mode == "append":
+            problem = _append_problem("\n".join(new_lines[:front_len]), start, level)
+            if problem:
+                raise ValueError(f"not appended to '{section}': {problem}")
 
         notes_path.write_text("\n".join(new_lines))
 
@@ -7019,13 +7154,33 @@ def run_json_command(args: list[str]) -> None:
                     created_by=_by,
                 )
         elif cmd == "update":
-            identifier = _pop_flag(cmd_args, "--id") or (cmd_args[0] if cmd_args else None)
+            identifier = _pop_flag(cmd_args, "--id")
+            if not identifier and cmd_args and not cmd_args[0].startswith("-"):
+                identifier = cmd_args.pop(0)                     # update <ref> --section ...
             section = _pop_flag(cmd_args, "--section")
             content = _pop_flag(cmd_args, "--content")
-            if not all([identifier, section, content]):
-                result = {"error": "Usage: update --id <id> --section <section> --content <content>"}
+            # todo_1398: --append / --mode append add to the section instead of replacing; --override bypasses
+            # the destructive-replace guard. Default stays replace, so existing callers are unchanged.
+            # One given badly (no value, empty, twice, --append against --mode replace) is an error, never
+            # quietly a plain replace. So is ANY word left over: a typo (--apend) or the unsupported
+            # --mode=append form would otherwise be ignored and the section replaced (Rook, r2 review).
+            _append = "--append" in cmd_args
+            if _append:
+                cmd_args.remove("--append")
+            _mode = _pop_flag(cmd_args, "--mode")
+            _override = _pop_flag(cmd_args, "--override")
+            _bad = (bool(cmd_args)
+                    or any(re.match(r"--(append|mode|override)(=|$)", v or "") for v in (section, content))
+                    or _mode == ""
+                    or (_override is not None and (not _override.strip() or _override.startswith("--")))
+                    or (_append and _mode not in (None, "append")))
+            if _bad or not all([identifier, section, content]):
+                result = {"error": "Usage: update --id <id> --section <section> --content <content> "
+                                   "[--append | --mode append] [--override <reason>]"}
             else:
-                result = ops_update(identifier=identifier, section=section, content=content)
+                result = ops_update(identifier=identifier, section=section, content=content,
+                                    mode="append" if _append else (_mode or "replace"),
+                                    override=_override or "")
         elif cmd == "create-light":
             note_text = _pop_flag(cmd_args, "--summary") or ""
             name = _pop_flag(cmd_args, "--name") or (cmd_args[0] if cmd_args else None)

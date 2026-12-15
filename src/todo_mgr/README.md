@@ -35,6 +35,26 @@ editor keep the user's draft and ask them to reload, without parsing stderr:
 
 The stderr text for 3 still starts with `conflict:`.
 
+## Replacing or adding to a section
+
+`todo_mgr --json update --id <todo> --section <name> --content <text>` **replaces** the
+section. To add to it instead, pass `--append` (or `--mode append`). Any other mode, and any of
+these options given without its value, is refused and nothing is written. So is any word `update`
+doesn't recognise, including the `--mode=append` form: write the value as a separate word.
+
+Appended text has to stay inside its section, so an append is also refused when it contains a
+heading at or above the section's own level (use a deeper one), or leaves a code fence open.
+
+A replace is *destructive* when it would discard more than half of the section and more than
+200 bytes (todo_1398). What happens then:
+
+- **By default** it goes through, and one line is added to `.todo_1398_would_refuse.log` in the
+  todo root.
+- **With `TODO_1398_ENFORCE=1`** it is refused and notes.md is left as it was. This is off until
+  PianoMan turns it on.
+- **With `--override "<reason>"`** it goes through either way, and the reason is recorded in the
+  todo's history.log first. If that line can't be written, nothing is changed.
+
 ## Tests
 
 The `test_*.py` files beside `todo_mgr.py` run with pytest from this folder, with
