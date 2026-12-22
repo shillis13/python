@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from textwrap import indent, dedent
-from typing import Callable
+from typing import Callable, Optional
 
 from common_utils.lib_outputColors import Colors
 
@@ -446,19 +446,21 @@ def _is_todo_dir(path: Path) -> bool:
     return (path / "notes.md").exists() or (path / "summary").exists()
 
 
-def _in_todo_hierarchy(path: Path) -> bool:
+def _in_todo_hierarchy(path: Path, root: Optional[Path] = None) -> bool:
     """todo_1447: True when `path` sits directly under the todos root, a container, or a todo directory.
 
-    Every ancestor between `path` and CURRENT_ROOT must itself be a todo directory, except a container
-    (completed/, trash/) directly under the root. Any other directory (data/, review_*/, testDir/, a pytest
-    temp tree) is a boundary, and nothing beneath it is a todo. Only ancestors are checked here; callers
-    apply their own test to `path` itself. See todo_mgr_spec.md, "What counts as a todo (todo_1447)".
+    Every ancestor between `path` and the root (default CURRENT_ROOT) must itself be a todo directory,
+    except a container (completed/, trash/) directly under the root. Any other directory (data/, review_*/,
+    testDir/, a pytest temp tree) is a boundary, and nothing beneath it is a todo. Only ancestors are checked
+    here; callers apply their own test to `path` itself. See todo_mgr_spec.md, "What counts as a todo
+    (todo_1447)". The number scan passes its own root (todo_1921).
     """
+    base = CURRENT_ROOT if root is None else Path(root)
     try:
-        ancestors = path.relative_to(CURRENT_ROOT).parts[:-1]
+        ancestors = path.relative_to(base).parts[:-1]
     except ValueError:
         return False
-    cur = CURRENT_ROOT
+    cur = base
     for depth, part in enumerate(ancestors):
         cur = cur / part
         if depth == 0 and part in _TODO_CONTAINERS:
@@ -2018,13 +2020,52 @@ def _id_alloc():
 def _todo_id_type():
     """todo_NNNN_*: folders only, the whole tree (completed/ and trash/ included), todo_1447 boundaries."""
     return _id_alloc().IdType(name="todo", prefix="todo_",
-                              include=lambda item, _root: _in_todo_hierarchy(item))
+                              include=lambda item, root: _in_todo_hierarchy(item, root))
+
+
+class TodoRootRefused(ValueError):
+    """A write was asked for in a folder that isn't part of a todo tree's numbering (todo_1921)."""
+
+
+def _tree_member(folder: Path, root: Path) -> bool:
+    """True when `folder` may hold new todos numbered in `root`: the root itself, a container
+    (completed/, trash/) directly under it, or a todo directory inside its todo_1447 hierarchy."""
+    folder = Path(folder).resolve()
+    if folder == root:
+        return True
+    try:
+        rel = folder.relative_to(root)
+    except ValueError:
+        return False
+    if len(rel.parts) == 1 and rel.parts[0] in _TODO_CONTAINERS:
+        return True
+    return _is_todo_dir(folder) and _in_todo_hierarchy(folder, root)
+
+
+def _numbering_root() -> Path:
+    """The tree whose numbers a write must not reuse, and whose lock it takes (todo_1921).
+
+    Todo numbers are unique across a whole tree. --root may name a folder inside the default tree:
+    a todo (such as todo_0587_uai_app) or completed/ or trash/ numbers and locks against the default
+    tree, so it can't reuse a number from elsewhere (it reused todo_1896). Any other folder inside the
+    default tree (data/, review_*/) is outside the todo_1447 hierarchy and is refused before any lock
+    or write. A root outside the default tree is its own store, exactly as given: nothing is inferred
+    from folder names or notes.md above it. To work in a separate tree, set TODO_ROOT to that tree
+    and use --root for a todo inside it."""
+    cur = CURRENT_ROOT
+    if cur == DEFAULT_ROOT or DEFAULT_ROOT not in cur.parents:
+        return cur
+    if _tree_member(cur, DEFAULT_ROOT):
+        return DEFAULT_ROOT
+    raise TodoRootRefused(
+        f"--root {cur} is inside the todo tree {DEFAULT_ROOT} but is not a todo, completed/ or "
+        f"trash/; nothing was created or moved (todo_1921)")
 
 
 @contextlib.contextmanager
 def _todo_id_lock():
     """Exclusive todo-number lock; raises a RuntimeError (IdLockBusy) after the timeout."""
-    with _id_alloc().id_lock(_todo_id_type(), CURRENT_ROOT, timeout=_TODO_ID_LOCK_TIMEOUT_S):
+    with _id_alloc().id_lock(_todo_id_type(), _numbering_root(), timeout=_TODO_ID_LOCK_TIMEOUT_S):
         yield
 
 
@@ -2035,7 +2076,10 @@ def _locked_move(src, dst) -> None:
 
 def _locked_create(impl, name: str, parent_dir: Path, *args):
     """Run a create path under the lock; remove only what it made for its number if it fails."""
-    return _id_alloc().allocate(_todo_id_type(), CURRENT_ROOT,
+    root = _numbering_root()
+    if not _tree_member(parent_dir, root):
+        raise TodoRootRefused(f"{parent_dir} is not a todo folder in {root}; nothing was created (todo_1921)")
+    return _id_alloc().allocate(_todo_id_type(), root,
                                 lambda _n: impl(name, parent_dir, *args),
                                 where=parent_dir, timeout=_TODO_ID_LOCK_TIMEOUT_S)
 
@@ -5087,12 +5131,13 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
 
 def get_next_todo_number() -> int:
     """The next free todo number: lib_id_alloc's scan, under the todo lock (todo_1693)."""
-    if not CURRENT_ROOT.is_dir():
+    root = _numbering_root()
+    if not root.is_dir():
         return 1
     ida = _id_alloc()
     t = _todo_id_type()
-    with ida.id_lock(t, CURRENT_ROOT, timeout=_TODO_ID_LOCK_TIMEOUT_S):
-        return ida.next_number(t, CURRENT_ROOT)
+    with ida.id_lock(t, root, timeout=_TODO_ID_LOCK_TIMEOUT_S):
+        return ida.next_number(t, root)
 
 
 def create_todo_from_template(name: str, parent_dir: Path) -> Path:
@@ -5618,7 +5663,10 @@ def edit_field(todo: Todo, field: str, notes_path: Path,
                         if new_path.exists():
                             return c(f"Title updated but rename skipped: "
                                      f"{new_name} already exists", Colors.YELLOW)
-                        _locked_move(str(todo.path), str(new_path))
+                        try:
+                            _locked_move(str(todo.path), str(new_path))
+                        except TodoRootRefused as e:  # todo_1921 (Throughline N1): title kept
+                            return c(f"Title updated but rename skipped: {e}", Colors.YELLOW)
                         return c(f"Title updated and renamed: "
                                  f"{todo.path.name} -> {new_name}", Colors.GREEN)
 
