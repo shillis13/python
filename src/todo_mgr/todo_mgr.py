@@ -377,6 +377,12 @@ class Todo:
     updated: str = ""
     priority: str = "Normal"  # High | Normal | Low (todo_0652). Normal = no marker file.
     origin: dict = field(default_factory=dict)  # full origin.yml contents (provenance)
+    load_errors: list[dict] = field(default_factory=list)  # todo_1677: this todo's files that couldn't be read
+
+    @property
+    def load_error(self) -> str:
+        """todo_1677: "<file>: <error>" for each of this todo's unreadable files, or ""."""
+        return "; ".join(f"{e['file']}: {e['error']}" for e in self.load_errors)
 
     @property
     def name(self) -> str:
@@ -434,6 +440,8 @@ def todo_to_dict(todo: Todo, ref: str = "") -> dict:
         "created_by": todo.origin.get("created_by"),
         "source": todo.origin.get("source"),
         "origin": todo.origin or None,
+        # todo_1677: only on a damaged todo, so a healthy one's record is unchanged.
+        **({"load_error": todo.load_error} if todo.load_errors else {}),
     }
 
 
@@ -499,6 +507,133 @@ def _dirs_without_status() -> list[Path]:
     return sorted(found)
 
 
+# === Damaged todo files (todo_1677) ===
+#
+# One file that can't be read must not break every command. The todo still loads, under its folder name with that
+# file's fields empty; every command names the damage (stderr, and `load_errors` in --json); and a command that would
+# write the damaged file, or whose check reads it, refuses. Nothing here repairs a file: a person does that.
+#
+# history.log is the exception for STATUS CHANGES only: it never blocks one (Hamilton 2026-10-30, todo_0718). The
+# result says that the separation-of-duties check was skipped or incomplete (_skipped_check_note).
+
+#: What a person sees instead of the damaged file's content.
+_DAMAGE_EFFECT = {
+    "notes.md": "shown by folder name",
+    "summary": "summary left out",
+    "assigned.yml": "owners unreadable",
+    "reviewer.yml": "reviewers unreadable",
+    "origin.yml": "creator and date unreadable",
+    "history.log": "history may be incomplete",
+}
+
+# The unreadable files found by the last load_todos() call: [{todo, path, file, error, offset, effect}].
+_LAST_LOAD_ERRORS: list[dict] = []
+
+
+class TodoFileDamagedError(ValueError):
+    """A command was refused because it writes, or its check reads, a file that can't be read (todo_1677)."""
+
+
+def _describe_read_error(e: Exception) -> tuple[str, "int | None"]:
+    """(one-line reason, byte offset or None) for a failed read."""
+    if isinstance(e, UnicodeDecodeError):
+        return f"invalid UTF-8 at byte {e.start}", e.start
+    mark = getattr(e, "problem_mark", None)
+    if mark is not None:
+        return f"invalid YAML at line {mark.line + 1}", None
+    if isinstance(e, OSError):
+        return e.strerror or type(e).__name__, None
+    if isinstance(e, RecursionError):
+        return "invalid YAML: nested too deeply", None
+    return " ".join(str(e).split())[:200] or type(e).__name__, None
+
+
+def _load_origin(todo_dir: Path) -> dict:
+    """origin.yml's contents; {} when absent or empty. Raises when it can't be read (read_origin doesn't)."""
+    origin_file = Path(todo_dir) / "origin.yml"
+    if not origin_file.exists():
+        return {}
+    import yaml
+    origin = yaml.safe_load(origin_file.read_text()) or {}
+    if not isinstance(origin, dict):
+        raise ValueError(f"expected named fields, found a {type(origin).__name__}")
+    return origin
+
+
+def _check_history(todo_dir: Path) -> None:
+    """Raise when history.log can't be read whole. Readers of its content use read_history, which never raises."""
+    hist = Path(todo_dir) / "history.log"
+    if hist.exists():
+        hist.read_text()
+
+
+def _file_error(todo_dir: Path, name: str) -> "dict | None":
+    """The load error for one of a todo's files, read now; None when the file is fine or absent."""
+    import yaml
+    path = Path(todo_dir) / name
+    try:
+        if name in ("assigned.yml", REVIEWER_FILE):
+            _read_uri_list(path)
+        elif name == "origin.yml":
+            _load_origin(todo_dir)
+        elif path.exists():
+            path.read_text()
+    except FileNotFoundError:                                 # moved away between the two steps: absent, not damaged
+        return None
+    except (yaml.YAMLError, OSError, ValueError, RecursionError) as e:        # UnicodeDecodeError is a ValueError
+        return _load_error(todo_dir, name, e)
+    return None
+
+
+def _load_error(todo_dir: Path, name: str, e: Exception) -> dict:
+    reason, offset = _describe_read_error(e)
+    try:
+        rel = str(Path(todo_dir).relative_to(CURRENT_ROOT))
+    except ValueError:
+        rel = str(todo_dir)
+    return {"todo": Path(todo_dir).name, "path": rel, "file": name, "error": reason, "offset": offset,
+            "effect": _DAMAGE_EFFECT[name]}
+
+
+def _damage_refusal(todo_dir: Path, *names: str) -> str:
+    """Why a command that needs these files must not run, or "" when all of them can be read."""
+    bad = [e for n in names if (e := _file_error(todo_dir, n))]
+    if not bad:
+        return ""
+    what = " and ".join(f"{e['file']} ({e['error']})" for e in bad)
+    return (f"{Path(todo_dir).name}: {what} can't be read, so nothing was changed. "
+            f"Fix the file by hand, then try again")
+
+
+def _require_readable(todo_dir: Path, *names: str) -> None:
+    """Raise TodoFileDamagedError if any of these files can't be read. Reads them now, not from the last load."""
+    problem = _damage_refusal(todo_dir, *names)
+    if problem:
+        raise TodoFileDamagedError(problem)
+
+
+def _skipped_check_note(todo_dir: Path, from_status: "str | None", to_status: str, override: str = "") -> str:
+    """What to say when a damaged history.log let a move past the separation-of-duties check, or "".
+
+    Only for a move that check covers: out of Reviewing or Testing, without --override, not to Blocked/Cancelled.
+    """
+    if (from_status not in ("Reviewing", "Testing") or to_status == from_status
+            or to_status in _ALWAYS_ALLOWED_TO or (override and str(override).strip())):
+        return ""
+    bad = _file_error(todo_dir, "history.log")
+    if not bad:
+        return ""
+    how = "only covered the readable part" if bad["offset"] is not None else "was skipped"
+    return f"history.log is damaged ({bad['error']}), so the check that you aren't approving your own work {how}"
+
+
+def _warn_load_errors() -> None:
+    """One stderr line per unreadable file. Called AFTER a command's own output: the first stderr line of a failed
+    command is a contract (set-notes' "conflict: ..." read by UAI todo_1707)."""
+    for e in _LAST_LOAD_ERRORS:
+        print(f"todo_mgr: {e['todo']} {e['file']} unreadable: {e['error']}; {e['effect']}", file=sys.stderr)
+
+
 def load_todos(include_completed: bool = False, include_trash: bool = False) -> dict[Path, Todo]:
     """Load all todos from filesystem.
 
@@ -520,6 +655,8 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
     discovered = [(p.parent, p.stem) for p in CURRENT_ROOT.rglob("*.status")]
     discovered += [(d, MISSING_STATUS_DEFAULT) for d in _dirs_without_status()]
     missing_status: list[Path] = []
+    load_errors: list[dict] = []
+    import yaml
 
     for todo_dir, status in discovered:
         # Skip if in template directory
@@ -559,16 +696,23 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
         else:
             priority = "Normal"
 
+        errors: list[dict] = []
+
+        def attempt(name, read, default):
+            """todo_1677: read one of this todo's files; on failure record it and use the default."""
+            try:
+                return read()
+            except FileNotFoundError:      # gone since it was listed: another session moved the todo; not damage
+                return default
+            except (yaml.YAMLError, OSError, ValueError, RecursionError) as e:     # UnicodeDecodeError is a ValueError
+                errors.append(_load_error(todo_dir, name, e))
+                return default
+
         # Load assigned URIs
-        assigned_file = todo_dir / "assigned.yml"
-        if assigned_file.exists():
-            import yaml
-            assigned = yaml.safe_load(assigned_file.read_text()) or []
-        else:
-            assigned = []
+        assigned = attempt("assigned.yml", lambda: _read_uri_list(todo_dir / "assigned.yml"), [])
 
         # todo_1421: reviewer URIs. No file = no reviewer (no migration of existing todos).
-        reviewer = _read_uri_list(todo_dir / REVIEWER_FILE)
+        reviewer = attempt(REVIEWER_FILE, lambda: _read_uri_list(todo_dir / REVIEWER_FILE), [])
 
         # Determine parent
         parent = todo_dir.parent
@@ -578,18 +722,20 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
         # Extract metadata from notes (rich) or the summary file (lightweight)
         notes_path = todo_dir / "notes.md"
         if has_notes:
-            title, summary, created, updated = extract_notes_metadata(notes_path)
+            title, summary, created, updated = attempt(
+                "notes.md", lambda: extract_notes_metadata(notes_path), ("", "", "", ""))
         else:
             title, summary, created, updated = "", "", "", ""
         if not summary and has_summary:
-            summary = next(
+            summary = attempt("summary", lambda: next(
                 (ln.strip() for ln in (todo_dir / "summary").read_text().splitlines()
                  if ln.strip()),
                 "",
-            )
+            ), "")
 
         # Provenance (origin.yml) — absent on legacy todos.
-        origin = read_origin(todo_dir)
+        origin = attempt("origin.yml", lambda: _load_origin(todo_dir), {})
+        attempt("history.log", lambda: _check_history(todo_dir), None)
         if not created and origin.get("created_at"):
             created = str(origin["created_at"])
 
@@ -613,8 +759,11 @@ def load_todos(include_completed: bool = False, include_trash: bool = False) -> 
             updated=updated,
             priority=priority,
             origin=origin,
+            load_errors=errors,
         )
+        load_errors += errors
 
+    _LAST_LOAD_ERRORS[:] = sorted(load_errors, key=lambda e: (e["path"], e["file"]))
     _LAST_MISSING_STATUS[:] = sorted(str(d.relative_to(CURRENT_ROOT)) for d in missing_status)
 
     # Populate children (guard against self-listing)
@@ -633,8 +782,8 @@ def extract_notes_metadata(notes_path: Path) -> tuple[str, str, str, str]:
     updated = ""
     
     try:
-        with notes_path.open() as fh:
-            lines = fh.readlines()
+        # Read whole, not line by line: a decode error then gives the byte's place in the FILE (todo_1677).
+        lines = notes_path.read_text().split("\n")
     except FileNotFoundError:
         return title, "", created, updated
     
@@ -1036,11 +1185,16 @@ def view_todo_detail(todo: Todo, refs: dict[str, Path],
     if todo.assigned:
         assigned_colored = ", ".join(c(a, Colors.CYAN) for a in todo.assigned)
         lines.append(f"  {c('Assigned:', Colors.DIM)}   {assigned_colored}")
+    damaged = {e["file"]: e["error"] for e in todo.load_errors}   # todo_1677
+    if "assigned.yml" in damaged:
+        lines.append(f"  {c('Assigned:', Colors.DIM)}   {c('owners unreadable', Colors.RED)}")
 
     # Reviewer (todo_1421)
     if todo.reviewer:
         reviewer_colored = ", ".join(c(r, Colors.CYAN) for r in todo.reviewer)
         lines.append(f"  {c('Reviewer:', Colors.DIM)}   {reviewer_colored}")
+    if REVIEWER_FILE in damaged:
+        lines.append(f"  {c('Reviewer:', Colors.DIM)}   {c('reviewers unreadable', Colors.RED)}")
 
     # Parent — DERIVED from physical directory nesting (single source of truth).
     if todo.parent:
@@ -1062,7 +1216,9 @@ def view_todo_detail(todo: Todo, refs: dict[str, Path],
     
     # Sections from notes.md
     notes_path = todo.path / "notes.md"
-    if notes_path.exists():
+    if "notes.md" in damaged:
+        lines.append(c(f"notes.md can't be read: {damaged['notes.md']}", Colors.RED))
+    elif notes_path.exists():
         sections = extract_populated_sections(notes_path)
         for heading, content in sections.items():
             lines.append(c(f"{heading}:", Colors.BOLD, Colors.YELLOW))
@@ -1374,10 +1530,7 @@ def _assign_todo(todo_dir: Path, uri: str) -> str:
     """Assign a URI to a todo. Creates/updates assigned.yml."""
     import yaml
     assigned_file = todo_dir / "assigned.yml"
-    if assigned_file.exists():
-        assigned = yaml.safe_load(assigned_file.read_text()) or []
-    else:
-        assigned = []
+    assigned = _read_uri_list(assigned_file)
     if uri in assigned:
         return "Already assigned to {}".format(uri)
     assigned.append(uri)
@@ -1391,7 +1544,7 @@ def _unassign_todo(todo_dir: Path, uri: str) -> str:
     assigned_file = todo_dir / "assigned.yml"
     if not assigned_file.exists():
         return "Not assigned to {}".format(uri)
-    assigned = yaml.safe_load(assigned_file.read_text()) or []
+    assigned = _read_uri_list(assigned_file)
     if uri not in assigned:
         return "Not assigned to {}".format(uri)
     assigned.remove(uri)
@@ -1419,11 +1572,15 @@ def _entity_key(uri: str) -> str:
 
 
 def _read_uri_list(path: Path) -> list[str]:
-    """A YAML list of URIs, or [] when the file is absent or empty."""
+    """A YAML list of URIs, or [] when the file is absent or empty. Raises when it can't be read as one."""
     if not path.exists():
         return []
     import yaml
-    return list(yaml.safe_load(path.read_text()) or [])
+    uris = yaml.safe_load(path.read_text()) or []
+    # Anything else used to load as nonsense: a bare string became a list of its letters (todo_1677).
+    if not isinstance(uris, list) or not all(isinstance(u, str) for u in uris):
+        raise ValueError("expected a list of URIs")
+    return uris
 
 
 def _write_uri_list(path: Path, uris: list[str]) -> None:
@@ -1495,13 +1652,10 @@ _ORIGIN_KEY_ORDER = ["created_by", "created_at", "source"]
 
 def read_origin(todo_dir: Path) -> dict:
     """Read origin.yml for a todo. Returns {} if absent/unreadable."""
-    origin_file = Path(todo_dir) / "origin.yml"
-    if not origin_file.exists():
-        return {}
     import yaml
     try:
-        return yaml.safe_load(origin_file.read_text()) or {}
-    except yaml.YAMLError:
+        return _load_origin(todo_dir)
+    except (yaml.YAMLError, OSError, ValueError, RecursionError):
         return {}
 
 
@@ -1812,11 +1966,19 @@ def enforce_transition(todo_dir, from_status, to_status, *,
     would-be refusal to a file and ALLOWS the move, so the live-on-save CLI never blocks the fleet before a
     planned rollout. --override bypasses the policy in both modes (and is never a would-refuse).
 
+    A damaged assigned.yml or reviewer.yml refuses the move (todo_1677).
+
     FAIL-OPEN (Hamilton 2026-10-30): the gate must never raise into the caller. The pure table check always
     applies (it does no I/O); the separation-of-duties check and the Blocked-prior lookup do read history,
     so any failure there is logged as GATE-ERROR and SKIPPED (SoD) / treated as no-prior — enforce mode
     still applies the table, warn mode still allows. history read/write are themselves hardened to not raise.
     """
+    # todo_1677: refused in both modes, override or not: these moves rest on who owns and reviews the todo, and a
+    # damaged file would read as "nobody". history.log is deliberately not here (see "Damaged todo files").
+    damage = _damage_refusal(todo_dir, "assigned.yml", REVIEWER_FILE)
+    if damage:
+        return False, damage, note
+
     enforce = _enforcement_enabled()
     ovr = bool(override and str(override).strip())
 
@@ -1881,6 +2043,12 @@ def ops_check_transition(identifier: str, to_status: str, note: str = "") -> dic
             return {"success": False, "error": f"Not found: {identifier}"}
         from_status = todo.status
 
+        damage = _damage_refusal(todo.path, "assigned.yml", REVIEWER_FILE)   # todo_1677: the gate refuses this too
+        if damage:
+            return {"success": True, "todo_id": target.name, "from_status": from_status, "to_status": resolved,
+                    "allowed": False, "needs_note": False, "would_refuse_reason": damage,
+                    "override_would_be_required": False}
+
         # todo_1392: a READ-ONLY preview must write NOTHING, even when a degraded history.log would normally
         # be recorded. The history reads below (_prior_status_before_blocked, the SoD actor lookup) go through
         # read_history, which logs HISTORY-ERROR on a corrupt/unreadable file. Capture those diagnostics into
@@ -1936,6 +2104,9 @@ def ops_check_transition(identifier: str, to_status: str, note: str = "") -> dic
         hist_errs = [f"{kind}: {what}" for kind, _name, what in captured if kind != "WOULD-REFUSE"]
         if hist_errs:
             result["history_error"] = "; ".join(hist_errs)
+        skipped = _skipped_check_note(todo.path, from_status, resolved)
+        if skipped:
+            result["warning"] = skipped
         return result
     except (ValueError, OSError) as e:
         return {"success": False, "error": str(e)}
@@ -2718,6 +2889,10 @@ def ops_comment(identifier: str, text: str, session: str = "",
     parent = " ".join((reply_to or "").split())
     note = "[{}|{}] {}".format(cid, parent, text)
     actor = session or current_session()
+    try:
+        _require_readable(path, "history.log")     # the duplicate check below reads it (todo_1677)
+    except TodoFileDamagedError as e:
+        return {"success": False, "error": str(e)}
     # The duplicate lookup and the append hold the todo's existing notes lock
     # (todo_1631 C1, Keystone: no new lock), so two retries racing with the same
     # id cannot both append. This widens that lock's use to comment appends.
@@ -2743,6 +2918,8 @@ def ops_comment(identifier: str, text: str, session: str = "",
     recipients = _comment_recipients(todos.get(path), actor)
     degraded = _self_exclusion_problem(actor, recipients) if recipients else ""
     extra = {"self_exclusion_degraded": degraded} if degraded else {}
+    if _file_error(path, "assigned.yml"):   # todo_1677: "no owners" would be untrue
+        extra["owners_unreadable"] = "assigned.yml can't be read, so the owners are not known and nobody was told"
     root_ok, _why = _notify_root_ok()
     if wait or not recipients or not root_ok:
         notify = _notify_comment(path.name, recipients, text, actor, cid)
@@ -2892,7 +3069,7 @@ def ops_get(identifier: str) -> dict:
 
         notes_path = todo.path / "notes.md"
         notes_content = ""
-        if notes_path.exists():
+        if notes_path.exists() and not any(e["file"] == "notes.md" for e in todo.load_errors):
             notes_content = notes_path.read_text()
 
         result = todo_to_dict(todo, inverse_ref.get(path, ""))
@@ -2954,14 +3131,21 @@ def ops_status(identifiers: list[str], new_status: str, note: str = "", override
             if old_status != resolved:
                 append_history(path, resolved, note=hist_note)
 
+            skipped = _skipped_check_note(path, old_status, resolved, override)   # todo_1677
             results.append({
                 "id": todo.name, "success": True,
-                "old_status": old_status, "new_status": resolved
+                "old_status": old_status, "new_status": resolved,
+                **({"warning": skipped} if skipped else {}),
             })
         except (ValueError, subprocess.CalledProcessError) as e:
             results.append({"id": identifier, "success": False, "error": str(e)})
 
-    return {"success": all(r["success"] for r in results), "results": results}
+    if not all(r["success"] for r in results):
+        # The reason at the top level too (as a multi-todo move has it): the workflow tools otherwise fall back to
+        # stderr, where a notice about some OTHER todo's damaged file would read as this refusal (todo_1677).
+        return {"success": False, "results": results,
+                    "error": next(r["error"] for r in results if not r["success"])}
+    return {"success": True, "results": results}
 
 
 def ops_flag(action: str, identifier: str, flag_name: str) -> dict:
@@ -3070,6 +3254,7 @@ def ops_assign(identifier: str, uri: str) -> dict:
         todo = todos.get(path)
         if not todo:
             return {"success": False, "error": f"Todo not found: {identifier}"}
+        _require_readable(path, "assigned.yml", REVIEWER_FILE)   # todo_1677
         msg = _assign_todo(path, uri)
         already = "Already assigned" in msg
         result = {"success": True, "todo_id": todo.name, "uri": uri, "message": msg, "already_assigned": already}
@@ -3092,6 +3277,7 @@ def ops_unassign(identifier: str, uri: str) -> dict:
         todo = todos.get(path)
         if not todo:
             return {"success": False, "error": f"Todo not found: {identifier}"}
+        _require_readable(path, "assigned.yml", REVIEWER_FILE)   # todo_1677
         msg = _unassign_todo(path, uri)
         not_assigned = "Not assigned" in msg
         result = {"success": True, "todo_id": todo.name, "uri": uri, "message": msg, "not_assigned": not_assigned}
@@ -3100,6 +3286,11 @@ def ops_unassign(identifier: str, uri: str) -> dict:
         return result
     except ValueError as e:
         return {"success": False, "error": str(e)}
+
+
+def _list_damage(todo, name: str) -> dict:
+    """{"load_error": ...} when `name` is the file this listing shows and it can't be read (todo_1677)."""
+    return next(({"load_error": f"{e['file']}: {e['error']}"} for e in todo.load_errors if e["file"] == name), {})
 
 
 def ops_assigned(identifier: str) -> dict:
@@ -3111,13 +3302,18 @@ def ops_assigned(identifier: str) -> dict:
         todo = todos.get(path)
         if not todo:
             return {"success": False, "error": f"Todo not found: {identifier}"}
-        return {"success": True, "todo_id": todo.name, "assigned": todo.assigned}
+        return {"success": True, "todo_id": todo.name, "assigned": todo.assigned,
+                **_list_damage(todo, "assigned.yml")}
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
 
-def _resolve_todo(identifier: str):
-    """(todo, error_result): the Todo for identifier, or a failed result to return as is."""
+def _resolve_todo(identifier: str, *needs: str):
+    """(todo, error_result): the Todo for identifier, or a failed result to return as is.
+
+    `needs` are the files this command writes or whose content its check reads: if one can't be read, that is the
+    failed result (todo_1677).
+    """
     todos = load_todos()
     refs = build_reference_map(todos)
     try:
@@ -3126,6 +3322,9 @@ def _resolve_todo(identifier: str):
         return None, {"success": False, "error": str(e)}
     if not todo:
         return None, {"success": False, "error": f"Todo not found: {identifier}"}
+    damage = _damage_refusal(todo.path, *needs)
+    if damage:
+        return None, {"success": False, "todo_id": todo.name, "error": damage}
     return todo, None
 
 
@@ -3209,7 +3408,7 @@ def ops_reviewer_add(identifier: str, uri: str, override: str = "") -> dict:
     bad = _bad_reviewer_uri([uri])
     if bad:
         return bad
-    todo, err = _resolve_todo(identifier)
+    todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE, "history.log")
     if err:
         return err
     if uri in todo.reviewer:
@@ -3239,7 +3438,7 @@ def ops_reviewer_set(identifier: str, uris: list[str], override: str = "") -> di
     bad = _bad_reviewer_uri(uris)
     if bad:
         return bad
-    todo, err = _resolve_todo(identifier)
+    todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE, "history.log")
     if err:
         return err
     try:
@@ -3297,10 +3496,11 @@ def ops_reviewer_check(identifier: str, uri: str) -> dict:
     if err:
         return err
     conflicts, hist_err = _conflicts_read_only(todo, [uri])
-    allowed = not conflicts
+    damage = _damage_refusal(todo.path, "assigned.yml", REVIEWER_FILE, "history.log")   # todo_1677: as add refuses
+    allowed = not conflicts and not damage
     result = {"success": True, "todo_id": todo.name, "uri": uri, "allowed": allowed,
-              "would_refuse_reason": None if allowed else _reviewer_sod_message(conflicts),
-              "override_would_be_required": not allowed, "conflict": conflicts.get(uri, [])}
+              "would_refuse_reason": damage or (None if allowed else _reviewer_sod_message(conflicts)),
+              "override_would_be_required": not allowed and not damage, "conflict": conflicts.get(uri, [])}
     if hist_err:
         result["history_error"] = hist_err
     return result
@@ -3308,7 +3508,7 @@ def ops_reviewer_check(identifier: str, uri: str) -> dict:
 
 def ops_reviewer_remove(identifier: str, uri: str) -> dict:
     """Remove `uri` from a todo's reviewers; the last removal deletes reviewer.yml (todo_1421)."""
-    todo, err = _resolve_todo(identifier)
+    todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE)
     if err:
         return err
     if uri not in todo.reviewer:
@@ -3331,7 +3531,8 @@ def ops_reviewer_show(identifier: str) -> dict:
     if err:
         return err
     conflicts, hist_err = _reviewer_conflict_rows(todo)              # show is read-only too
-    result = {"success": True, "todo_id": todo.name, "reviewer": todo.reviewer, "conflicts": conflicts}
+    result = {"success": True, "todo_id": todo.name, "reviewer": todo.reviewer, "conflicts": conflicts,
+              **_list_damage(todo, REVIEWER_FILE)}
     if hist_err:
         result["history_error"] = hist_err
     return result
@@ -3572,6 +3773,9 @@ def ops_get_section(identifier: str, section: str) -> dict:
         notes_path = target / "notes.md"
         if not notes_path.exists():
             return {"success": False, "error": f"No notes.md found at {target}"}
+        damage = _file_error(target, "notes.md")   # todo_1677
+        if damage:
+            return {"success": False, "error": f"{target.name}: notes.md can't be read ({damage['error']})"}
         body = extract_section_body(notes_path, section)
         if body is None:
             return {"success": False, "error": f"Section '{section}' not found in {target.name}"}
@@ -3619,6 +3823,7 @@ def ops_complete(identifier: str, override: str = "") -> dict:
         if not ok:
             return {"success": False, "error": reason, "old_status": todo.status, "new_status": "Done"}
 
+        skipped = _skipped_check_note(todo.path, todo.status, "Done", override)   # todo_1677; before the move
         run_script("set_status", "done", str(todo.path), quiet=True)
 
         # Append history before moving so the trail travels with the dir.
@@ -3638,7 +3843,8 @@ def ops_complete(identifier: str, override: str = "") -> dict:
 
         _locked_move(str(todo.path), str(dest))
 
-        return {"success": True, "todo_id": todo.name, "moved_to": str(dest)}
+        return {"success": True, "todo_id": todo.name, "moved_to": str(dest),
+                **({"warning": skipped} if skipped else {})}
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         return {"success": False, "error": str(e)}
 
@@ -3693,6 +3899,7 @@ def ops_kanban(include_done: bool = False, include_cancelled: bool = False) -> d
                 "flags": todo.flags,
                 "tags": todo.tags[:3],
                 "summary": todo.summary[:80] if todo.summary else "",
+                **({"load_error": todo.load_error} if todo.load_errors else {}),
             })
 
     for col in columns.values():
@@ -3754,6 +3961,7 @@ def ops_validate() -> dict:
     - Multiple or invalid .priority files
     - Completed todos still in the active directory tree
     - Orphaned children (parent dir doesn't exist or isn't a todo)
+    - Files that can't be read (todo_1677)
     """
     todos = load_todos(include_completed=True, include_trash=True)
     issues: list[dict] = []
@@ -3808,6 +4016,13 @@ def ops_validate() -> dict:
             "id": todo_dir.name,
             "path": rel,
             "message": f"No .status file in {rel}",
+        })
+
+    # Files that can't be read (todo_1677)
+    for e in _LAST_LOAD_ERRORS:
+        issues.append({
+            "type": "unreadable_file", "id": e["todo"], "path": e["path"], "file": e["file"], "offset": e["offset"],
+            "message": f"{e['file']} can't be read in {e['path']}: {e['error']}; {e['effect']}",
         })
 
     # Per-todo checks
@@ -3926,13 +4141,24 @@ def ops_duplicate(identifier: str, new_name: str) -> dict:
     refs = build_reference_map(todos)
     try:
         path = resolve_target(identifier, todos, refs)
+        _require_readable(path, "notes.md")   # todo_1677: before the copy, which rewrites its title and dates
 
         new_dir = path.parent / f"todo_{new_name}"
         if new_dir.exists():
             return {"success": False, "error": f"Already exists: {new_dir.name}"}
 
         with _todo_id_lock():
-            shutil.copytree(path, new_dir, symlinks=True)
+            # mkdir decides whose folder this is: another session may have made it since the check above.
+            # Only a folder this call made may be removed again (todo_1677 r1b deleted the other session's todo).
+            try:
+                new_dir.mkdir()
+            except FileExistsError:
+                return {"success": False, "error": f"Already exists: {new_dir.name}"}
+            try:
+                shutil.copytree(path, new_dir, symlinks=True, dirs_exist_ok=True)
+            except BaseException:           # e.g. a file it may not read: no half-copied todo that looks real
+                shutil.rmtree(new_dir, ignore_errors=True)
+                raise
 
         # Update notes.md
         notes_path = new_dir / "notes.md"
@@ -4246,6 +4472,9 @@ def cmd_status(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) 
                     flag_file.unlink()
 
             results.append(c(f"  ✓ {path.name} → {resolved}", Colors.GREEN))
+            skipped = _skipped_check_note(path, existing_status, resolved, override)   # todo_1677
+            if skipped:
+                results.append(c(f"    Warning: {skipped}", Colors.YELLOW))
         except (ValueError, subprocess.CalledProcessError) as e:
             # A per-item failure in a BATCH still has to move the exit code —
             # these are appended rather than returned, so the fail() conversion
@@ -4386,11 +4615,14 @@ def cmd_reviewer(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
             return ops_failed(result)
         if result["allowed"]:
             return c(f"Allowed: {result['uri']} may review {result['todo_id']}", Colors.GREEN)
-        return c(f"WOULD REFUSE (needs --override): {result['would_refuse_reason']}", Colors.YELLOW)
+        how = " (needs --override)" if result["override_would_be_required"] else ""
+        return c(f"WOULD REFUSE{how}: {result['would_refuse_reason']}", Colors.YELLOW)
     if action == "show":
         result = ops_reviewer_show(args[1])
         if not result["success"]:
             return ops_failed(result)
+        if result.get("load_error"):
+            return c(f"Reviewers unreadable for {result['todo_id']}: {result['load_error']}", Colors.YELLOW)
         if not result["reviewer"]:
             return c(f"No reviewer for {result['todo_id']}", Colors.DIM)
         lines = [c(f"Reviewers for {result['todo_id']}:", Colors.BOLD)]
@@ -4421,6 +4653,8 @@ def cmd_assigned(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
     if not result["success"]:
         return ops_failed(result)
     assigned = result["assigned"]
+    if result.get("load_error"):
+        return c(f"Owners unreadable for {result['todo_id']}: {result['load_error']}", Colors.YELLOW)
     if not assigned:
         return c(f"No assignments for {result['todo_id']}", Colors.DIM)
     lines = [c(f"Assignments for {result['todo_id']}:", Colors.BOLD)]
@@ -4591,7 +4825,10 @@ def cmd_comment(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path])
             lines.append(c(f"  ⚠ NOT notified: {f['to']} — {f['error']}", Colors.YELLOW))
         lines.append(c("  The comment was saved, but the assignee was not told. "
                        "Tell them directly.", Colors.YELLOW))
-    if not n.get("recipients"):
+    if result.get("owners_unreadable"):
+        lines.append(c(f"  ⚠ Nobody was notified: {result['owners_unreadable']}. Tell them directly.",
+                       Colors.YELLOW))
+    elif not n.get("recipients"):
         lines.append(c("  ⚠ Nobody was notified — this todo has no assignee "
                        "(or you are its only assignee). If this was a rejection, "
                        "assign it or tell them directly.", Colors.YELLOW))
@@ -4775,6 +5012,12 @@ def cmd_migrate(args: list[str], todos: dict[Path, Todo],
     for path in targets:
         name = path.name
         notes_path = path / 'notes.md'
+        damage = _damage_refusal(path, "notes.md", "origin.yml", "history.log")   # todo_1677: skip it, not the run
+        if damage:
+            errors += 1
+            flagged.append(damage)
+            lines.append(c(f"  ERROR {damage}", Colors.RED))
+            continue
         # Read notes first so the `**Created:**` date can seed origin.yml before
         # migration strips it (the only creation record for history-less todos).
         old = notes_path.read_text() if notes_path.exists() else ''
@@ -5058,6 +5301,10 @@ def write_notes_cas(todo_path: Path, content: str, expect: str | None) -> dict:
                     "expected": expect,
                     "actual": current,
                 }
+        damage = _file_error(todo_path, "notes.md")   # todo_1677: after the conflict check, which app code reads
+        if damage:
+            return {"success": False, "code": NOTES_READ_ERROR,
+                    "error": f"notes.md could not be read ({damage['error']}) - nothing was written"}
         tmp = notes_path.with_suffix(".md.tmp")
         tmp.write_text(content)
         os.replace(str(tmp), str(notes_path))
@@ -5443,6 +5690,7 @@ def cmd_link(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) ->
     try:
         source = resolve_target(args[0], todos, refs)
         target = resolve_target(args[1], todos, refs)
+        _require_readable(source, "notes.md")   # todo_1677: the link is recorded there
         label = args[2] if len(args) > 2 else target.name
         
         data_dir = source / "data"
@@ -5475,6 +5723,7 @@ def append_note(notes_path: Path, note: str) -> None:
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     entry = f"{timestamp}: {note}\n"
     with notes_lock(notes_path.parent):
+        _require_readable(notes_path.parent, "notes.md")   # todo_1677
         with notes_path.open("a") as fh:
             fh.write(entry)
 
@@ -5504,6 +5753,7 @@ def cmd_edit(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) ->
             return edit_field(todo, field, notes_path, inline)
 
         # Otherwise show menu
+        _require_readable(path, "notes.md")   # todo_1677: the menu shows its sections
         return edit_menu(todo, notes_path)
     
     except ValueError as e:
@@ -5694,7 +5944,9 @@ def edit_field(todo: Todo, field: str, notes_path: Path,
             run_script("set_status", resolved.lower(), str(todo.path))
             if todo.status != resolved:            # record the transition so the trail/SoD see interactive moves
                 append_history(todo.path, resolved, note=hist_note)
-            return c(f"Status updated to {resolved}", Colors.GREEN)
+            skipped = _skipped_check_note(todo.path, todo.status, resolved)   # todo_1677
+            return c(f"Status updated to {resolved}", Colors.GREEN) + (
+                "\n" + c(f"Warning: {skipped}", Colors.YELLOW) if skipped else "")
 
     elif field == "tags":
         print(f"  Current: {', '.join(todo.tags) or '(none)'}")
@@ -5828,6 +6080,7 @@ def edit_child(todo: Todo, todos: dict[Path, Todo],
 def update_notes_field(notes_path: Path, field: str, value: str) -> None:
     """Update a field in notes.md. Read-modify-write, so it takes the lock."""
     with notes_lock(notes_path.parent):
+        _require_readable(notes_path.parent, "notes.md")   # todo_1677
         content = notes_path.read_text()
 
         if field == "title":
@@ -6051,6 +6304,7 @@ def update_notes_section(notes_path: Path, section: str, new_content: str, *,
 
     # Read-modify-write, so it serialises with the CAS (todo_0768).
     with notes_lock(notes_path.parent):
+        _require_readable(notes_path.parent, "notes.md")   # todo_1677
         lines = notes_path.read_text().splitlines()
 
         # Find the section + its boundary through the SAME fence/indent-aware structural scan the guard
@@ -6182,7 +6436,8 @@ def cmd_validate(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
     lines = [c(f"Found {result['issue_count']} issue(s):", Colors.YELLOW), ""]
     for issue in result["issues"]:
         icon = {"duplicate_id": "DUP", "missing_status": "NO_STATUS",
-                "multiple_status": "MULTI_STATUS", "completed_in_active": "MISPLACED"
+                "multiple_status": "MULTI_STATUS", "completed_in_active": "MISPLACED",
+                "unreadable_file": "UNREADABLE"
                 }.get(issue["type"], issue["type"])
         lines.append(f"  [{c(icon, Colors.RED)}] {issue['message']}")
     # DECIDED (todo_0740 review asked): findings make validate exit nonzero, like a
@@ -6206,7 +6461,8 @@ def cmd_complete(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
 
     result = ops_complete(args[0], override=override)
     if result["success"]:
-        return c(f"Completed: {result['todo_id']} → completed/", Colors.GREEN)
+        warning = "\n" + c(f"Warning: {result['warning']}", Colors.YELLOW) if result.get("warning") else ""
+        return c(f"Completed: {result['todo_id']} → completed/", Colors.GREEN) + warning
     return ops_failed(result)
 
 
@@ -7073,6 +7329,7 @@ def repl() -> None:
 
     print(c(f"todo_mgr v{VERSION}", Colors.BOLD), f"- TODO_ROOT={CURRENT_ROOT}")
     print(run_command("kanban"))
+    _warn_load_errors()
     print()
     print(c("Type 'help' for commands, 'quit' to exit.", Colors.DIM))
 
@@ -7098,6 +7355,7 @@ def repl() -> None:
         result = run_command(line, interactive=True)
         if result:
             print(result)
+        _warn_load_errors()
 
 
 def _json_leftovers(cmd_args: list[str], positional_name: str | None) -> dict | None:
@@ -7133,6 +7391,7 @@ def run_json_command(args: list[str]) -> None:
 
     cmd = args[0].lower()
     cmd_args = args[1:]
+    _LAST_LOAD_ERRORS.clear()
 
     try:
         if cmd == "list":
@@ -7373,7 +7632,10 @@ def run_json_command(args: list[str]) -> None:
         else:
             result = {"error": f"Unknown JSON command: {cmd}"}
 
+        if isinstance(result, dict) and _LAST_LOAD_ERRORS:   # todo_1677: absent when every file was read
+            result["load_errors"] = list(_LAST_LOAD_ERRORS)
         print(json.dumps(result, indent=2, default=str))
+        _warn_load_errors()
         # JSON mode had the same defect as the text path: an {"error": ...} or
         # success=False payload printed fine and the process still exited 0, so
         # every caller (the workflow MCP server included) read a failure as a
@@ -7474,6 +7736,7 @@ def main() -> None:
         # (scripts/DESIGN.md: the log is the evidence channel, the exit code the
         # indicator). Both are required; neither substitutes for the other.
         print(result, file=sys.stderr if current_exit_code() else sys.stdout)
+    _warn_load_errors()
 
     sys.exit(current_exit_code())
 

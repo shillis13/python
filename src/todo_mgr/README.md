@@ -55,6 +55,36 @@ A replace is *destructive* when it would discard more than half of the section a
 - **With `--override "<reason>"`** it goes through either way, and the reason is recorded in the
   todo's history.log first. If that line can't be written, nothing is changed.
 
+## A todo with a damaged file
+
+If one of a todo's files can't be read (bytes that aren't valid UTF-8, broken YAML, no permission), every command still
+works (todo_1677). That todo loads under its folder name, with what the damaged file holds left empty.
+
+- **Every command names it**, one line per damaged file, on stderr after its own output:
+  `todo_mgr: todo_0012_example notes.md unreadable: invalid UTF-8 at byte 1234; shown by folder name`
+- **`--json`** adds `load_errors` to the result: `todo`, `path`, `file`, `error`, `offset` (the byte, or null) and
+  `effect`. In a list, the todo itself carries `load_error`. Neither key is there when every file was read. The text
+  command `json` prints a bare list, so there the stderr line is the notice.
+- **`validate`** reports each one as `unreadable_file`.
+
+A command that writes the damaged file, or whose check reads it, refuses, and `--override` doesn't change that:
+
+| Damaged file | What refuses on that todo |
+|---|---|
+| `notes.md` | `set-notes`, `update`, `get-section`, `edit` (menu, title, sections, note), `link` from it, `duplicate`, `migrate` |
+| `assigned.yml`, `reviewer.yml` | status changes, `complete`, `assign`, `unassign`, `reviewer add`, `set` and `remove` |
+| `history.log` | `comment`, `reviewer add` and `set`, `migrate` |
+| `origin.yml` | `migrate` |
+| `summary` | nothing |
+
+`check-transition` and `reviewer check` say the same in advance. A comment is saved when `assigned.yml` is damaged, and
+the reply says nobody was told.
+
+**A damaged `history.log` never blocks a status change** (todo_0718). For a move out of Reviewing or Testing, the result
+carries a `warning` that the check against approving your own work was skipped or incomplete.
+
+Nothing repairs or rewrites a damaged file. Fix it by hand.
+
 ## Tests
 
 The `test_*.py` files beside `todo_mgr.py` run with pytest from this folder, with

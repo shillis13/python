@@ -416,9 +416,8 @@ def test_f3_get_without_conflicts_reports_an_empty_list(tree):
 
 def _break_history(root):
     h = _dir(root) / "history.log"
-    if h.exists():
-        h.unlink()
-    h.mkdir()                                   # RuntimeGate's witness: audit append must fail
+    h.touch()
+    h.chmod(0o444)                              # the audit append must fail; still readable, so not damaged (todo_1677)
 
 
 @pytest.mark.parametrize("verb", ["add", "set"])
