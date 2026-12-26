@@ -25,6 +25,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -5599,6 +5600,7 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
     """Replace a todo's whole notes.md.
 
     Usage: set-notes <ref> [--content <text>] [--expect-sha256 <hex>]
+                     [--content-bytes <n>]
 
     Exits 0 written, 1 other failure (an unreadable notes.md included), 2 bad
     arguments, 3 (NOTES_CONFLICT_EXIT) when --expect-sha256 no longer matches,
@@ -5608,17 +5610,41 @@ def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
     writes through todo_mgr (the data authority) so the UI/scripts never write
     notes.md directly.
     """
+    # The length of the text as the caller sent it, in bytes (todo_2116). On stdin a text that was
+    # cut off, because its sender died while writing, looks just like a shorter one, and the
+    # whole file is replaced by it. A malformed flag never degrades to writing without the check.
+    sent: int | None = None
+    if '--content-bytes' in args:
+        i = args.index('--content-bytes')
+        value = args[i + 1] if i + 1 < len(args) else ''
+        if not re.fullmatch(r'[0-9]+', value):
+            return bad_args("set-notes: --content-bytes requires a whole number of bytes, "
+                            "got %r; refusing to write without the check" % (value[:80],))
+        sent = int(value)
+        args = args[:i] + args[i + 2:]
     positional = [a for a in args if not a.startswith('--')]
     if not positional:
-        return bad_args("Usage: set-notes <ref> [--content <text>] "
-                        "[--expect-sha256 <hex>]  (content else read from stdin)")
+        return bad_args("Usage: set-notes <ref> [--content <text>] [--expect-sha256 <hex>] "
+                        "[--content-bytes <n>]  (content else read from stdin)")
     content: str | None = None
     if '--content' in args:
         i = args.index('--content')
         if i + 1 < len(args):
             content = args[i + 1]
-    if content is None:
+    got: int | None = None
+    if content is None and sent is None:
         content = sys.stdin.read()
+    elif content is None:
+        # Counted before decoding: reading as text turns \r\n into \n. Then decoded as sys.stdin does.
+        raw = sys.stdin.buffer.read()
+        got = len(raw)
+        if got == sent:
+            content = io.TextIOWrapper(io.BytesIO(raw), encoding=sys.stdin.encoding,
+                                       errors=sys.stdin.errors).read()
+    elif sent is not None:
+        got = len(content.encode('utf-8', 'surrogateescape'))
+    if got != sent:
+        return fail(f"incomplete: {got} of {sent} bytes of the new notes arrived - nothing was written")
     # The caller's expected revision. When given, the write is a compare-and-swap
     # under a lock; when absent, behaviour is unchanged for existing callers.
     #
@@ -7431,15 +7457,18 @@ To put a todo in a project, assign it: assign <ref> uai://project/<id>
     create subtask --parent IP2 --flags needs_testing
 """,
     "set-notes": """
-{bold}set-notes{reset} <ref> [--content <text>] [--expect-sha256 <hex>]
+{bold}set-notes{reset} <ref> [--content <text>] [--expect-sha256 <hex>] [--content-bytes <n>]
 
 Replace a todo's whole notes.md. Without --content the new text is read from stdin.
 With --expect-sha256 the write happens only if notes.md still has that sha256.
+With --content-bytes it happens only if the new text has that many bytes, so that a text
+that was cut off on the way can't replace the notes.
 
 {bold}Exit codes:{reset}
     0  written
-    1  any other failure, e.g. the todo does not exist or notes.md can't be read
-    2  bad arguments, including a malformed --expect-sha256
+    1  any other failure, e.g. the todo does not exist, notes.md can't be read, or the new
+       text doesn't have --content-bytes bytes
+    2  bad arguments, including a malformed --expect-sha256 or --content-bytes
     3  --expect-sha256 did not match: notes.md changed on disk or is gone,
        nothing was written
 

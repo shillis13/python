@@ -33,6 +33,9 @@ editor keep the user's draft and ask them to reload, without parsing stderr:
   not a conflict.
 - A malformed `--expect-sha256` value: **2**, and nothing is written.
 
+`set-notes --content-bytes <n>` (todo_2116) says how long the new text is. If it was cut off on the way, for example
+because the app died while sending it, nothing is written: **1**, and stderr starts with `incomplete:`. A malformed number: **2**.
+
 The stderr text for 3 still starts with `conflict:`.
 
 ## Replacing or adding to a section
