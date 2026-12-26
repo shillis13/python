@@ -58,6 +58,22 @@ A replace is *destructive* when it would discard more than half of the section a
 - **With `--override "<reason>"`** it goes through either way, and the reason is recorded in the
   todo's history.log first. If that line can't be written, nothing is changed.
 
+## A change to the text leaves a history line
+
+Every command that changes a todo's text or title (`set-notes`, `update`, `edit`, a note, `migrate`) adds one line to
+history.log once the text is saved (todo_2149). Its kind is `section`, like the override line above, and its note begins
+with `TEXT:`
+
+    2026-12-26T00:30:00-05:00 | section | <session> | TEXT: replaced 'Plan' | sha256 1a2b3c4d5e6f
+
+- **It never holds any of the text or the title,** only what was done, the section's name if it's known, and the first
+  12 characters of the new notes.md's sha256.
+- **Name somebody for the text only if that hash is still the file's.** Otherwise the file was changed directly
+  since then, by nobody knows whom.
+- **No line** when nothing changed, or only the end of the file, and for a new or duplicated todo, whose first line says so.
+- **If the line can't be written, the save still counts,** and the caller gets a warning (`warning` in the result).
+- The todo's "updated" time follows, because it's the time of the last history line.
+
 ## A todo with a damaged file
 
 If one of a todo's files can't be read (bytes that aren't valid UTF-8, broken YAML, no permission), every command still

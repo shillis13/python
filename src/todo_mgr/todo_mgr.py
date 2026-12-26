@@ -1796,6 +1796,24 @@ def read_history(todo_dir: Path) -> list[dict]:
     return entries
 
 
+def _note_text_change(todo_dir: Path, what: str, before: "bytes | None", after: bytes) -> str:
+    """One history line for a change to notes.md (todo_2149): `section`, "TEXT: <what> | sha256 <first 12 of the new file>".
+
+    Call it after the write, with notes_lock held. `after` is what was written, not the file read again: a direct edit
+    in between must not get this caller's name (only `edit ... open` has to read it again: the editor wrote it). A reader names somebody only if the hash is still the file's. The line
+    never holds any of the text. Nothing is noted when only the end of the file differs.
+
+    Returns "" or a warning. The save counts either way.
+    """
+    if before is not None and before.rstrip() == after.rstrip():
+        return ""
+    if append_history(todo_dir, "section", note=f"TEXT: {what} | sha256 {hashlib.sha256(after).hexdigest()[:12]}"):
+        return ""
+    warning = f"{Path(todo_dir).name}: the text was saved, but the change couldn't be noted in history.log"
+    print(f"todo_mgr: {warning}", file=sys.stderr)
+    return warning
+
+
 # history.log also holds lines that are NOT status changes: comments, notify
 # outcomes, and move records. Status readers counted them as statuses, so a Blocked
 # todo that received a comment restored to "comment", and a comment between
@@ -1810,7 +1828,7 @@ def read_history(todo_dir: Path) -> list[dict]:
 # did "note" lines, which it never listed. Measured on every live history on 2026-12-24: no real
 # status is written in lowercase.
 # Kinds in use: comment, notify, move, assign, reviewer (todo_1666), section (todo_1398: an
-# --override let a section replace discard most of its content), note, commit (todo_1665).
+# --override let a section replace discard most of its content; todo_2149: a text or title change), note, commit (todo_1665).
 def _is_event_kind(kind: "str | None") -> bool:
     """True for a history line that isn't a status change."""
     return bool(kind) and kind[0].islower()
@@ -3806,7 +3824,7 @@ def ops_create(
         if description:
             notes_path = new_path / "notes.md"
             if notes_path.exists():
-                update_notes_section(notes_path, "Description", description)
+                update_notes_section(notes_path, "Description", description, noted=False)
 
         # Provenance (origin.yml) + initial history trail.
         init_origin(new_path, created_by=created_by, source=source)
@@ -3884,9 +3902,10 @@ def ops_update(
 
         # update_notes_section takes the lock itself — the rule lives at the
         # primitive so no caller can route around it.
-        update_notes_section(notes_path, section, content, mode=mode, override=override)
+        warning = update_notes_section(notes_path, section, content, mode=mode, override=override)
 
         return {
+            **({"warning": warning} if warning else {}),
             "success": True,
             "todo_id": target.name,
             "section": section,
@@ -5378,6 +5397,7 @@ def cmd_migrate(args: list[str], todos: dict[Path, Todo],
                                    f"re-read, skipped", Colors.RED))
                     continue
                 notes_path.write_text(fresh)
+                _note_text_change(notes_path.parent, "migrated", current.encode("utf-8"), fresh.encode("utf-8"))
             migrated += 1
             lines.append(c(f"  migrated {name}", Colors.GREEN)
                          + (f"  [{origin_note}]" if origin_note else ""))
@@ -5584,6 +5604,7 @@ def write_notes_cas(todo_path: Path, content: str, expect: str | None) -> dict:
         if damage:
             return {"success": False, "code": NOTES_READ_ERROR,
                     "error": f"notes.md could not be read ({damage['error']}) - nothing was written"}
+        before = notes_path.read_bytes() if notes_path.exists() else None
         tmp = notes_path.with_suffix(".md.tmp")
         tmp.write_text(content)
         os.replace(str(tmp), str(notes_path))
@@ -5591,8 +5612,9 @@ def write_notes_cas(todo_path: Path, content: str, expect: str | None) -> dict:
         # re-reading: a re-read after unlock could hash somebody else's write and
         # report it as the revision this command produced.
         revision = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        warning = _note_text_change(todo_path, "whole notes", before, content.encode("utf-8"))
     return {"success": True, "todo_id": todo_path.name, "bytes": len(content),
-            "revision": revision}
+            "revision": revision, **({"warning": warning} if warning else {})}
 
 
 def cmd_set_notes(args: list[str], todos: dict[Path, Todo],
@@ -6028,8 +6050,10 @@ def append_note(notes_path: Path, note: str) -> None:
     entry = f"{timestamp}: {note}\n"
     with notes_lock(notes_path.parent):
         _require_readable(notes_path.parent, "notes.md")   # todo_1677
+        before = notes_path.read_bytes() if notes_path.exists() else b""
         with notes_path.open("a") as fh:
             fh.write(entry)
+        _note_text_change(notes_path.parent, "note added", before, before + entry.encode("utf-8"))
 
 
 def cmd_edit(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
@@ -6131,7 +6155,10 @@ def edit_menu(todo: Todo, notes_path: Path) -> str:
                     # participates in the same serialisation as everything else.
                     # It CAN block another writer for as long as the human takes.
                     with notes_lock(todo.path):
+                        before = notes_path.read_bytes() if notes_path.exists() else None
                         subprocess.run([editor, str(notes_path)])
+                        if notes_path.exists():
+                            _note_text_change(todo.path, "whole notes", before, notes_path.read_bytes())
                     print(c("Opened in editor", Colors.GREEN))
                     # Reload todo after editor closes
                     todos = load_todos()
@@ -6385,7 +6412,7 @@ def update_notes_field(notes_path: Path, field: str, value: str) -> None:
     """Update a field in notes.md. Read-modify-write, so it takes the lock."""
     with notes_lock(notes_path.parent):
         _require_readable(notes_path.parent, "notes.md")   # todo_1677
-        content = notes_path.read_text()
+        content = before = notes_path.read_text()
 
         if field == "title":
             # Replace the first # heading, or insert one if the todo has none
@@ -6393,6 +6420,7 @@ def update_notes_field(notes_path: Path, field: str, value: str) -> None:
             content = _set_title_heading(content, value)
 
         notes_path.write_text(content)
+        _note_text_change(notes_path.parent, field, before.encode("utf-8"), content.encode("utf-8"))
 
 
 class RecursiveNotesInjectionError(ValueError):
@@ -6571,8 +6599,8 @@ def _append_problem(front: str, start: int, level: int) -> str | None:
 
 
 def update_notes_section(notes_path: Path, section: str, new_content: str, *,
-                         mode: str = "replace", override: str = "") -> None:
-    """Update a section in notes.md.
+                         mode: str = "replace", override: str = "", noted: bool = True) -> str:
+    """Update a section in notes.md. Returns "" or a warning: saved, but not noted in history.log (todo_2149).
 
     Handles both legacy flat `## Section` headings and the subtab-convention
     `### Section` headings (a section within `## Contents`). A section body runs
@@ -6588,6 +6616,7 @@ def update_notes_section(notes_path: Path, section: str, new_content: str, *,
             body (todo_1398 — the non-breaking verb for "add my findings"). Default stays replace.
         override: a reason that bypasses the todo_1398 destructive-replace guard. When the guard would have
             fired, the reason is recorded in history.log BEFORE the write; if it can't be, nothing is written.
+        noted: False for a todo that is just being created, whose first history line says so.
 
     Raises:
         ValueError: if mode is neither "replace" nor "append" (a misspelled append must not replace), an
@@ -6609,7 +6638,8 @@ def update_notes_section(notes_path: Path, section: str, new_content: str, *,
     # Read-modify-write, so it serialises with the CAS (todo_0768).
     with notes_lock(notes_path.parent):
         _require_readable(notes_path.parent, "notes.md")   # todo_1677
-        lines = notes_path.read_text().splitlines()
+        before = notes_path.read_text()
+        lines = before.splitlines()
 
         # Find the section + its boundary through the SAME fence/indent-aware structural scan the guard
         # and getter use (todo_1074 F1), so a `## Section` written inside a code example is never mistaken
@@ -6623,6 +6653,7 @@ def update_notes_section(notes_path: Path, section: str, new_content: str, *,
                 start, level = idx, lvl
                 break
 
+        what = ("added" if start is None else "appended to" if mode == "append" else "replaced") + f" '{section}'"
         if start is not None:
             end = len(lines)
             for idx, lvl, _title in headings:
@@ -6678,7 +6709,9 @@ def update_notes_section(notes_path: Path, section: str, new_content: str, *,
             if problem:
                 raise ValueError(f"not appended to '{section}': {problem}")
 
-        notes_path.write_text("\n".join(new_lines))
+        after = "\n".join(new_lines)
+        notes_path.write_text(after)
+        return _note_text_change(notes_path.parent, what, before.encode("utf-8"), after.encode("utf-8")) if noted else ""
 
 
 def cmd_template(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:

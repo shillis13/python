@@ -163,7 +163,7 @@ def test_override_is_recorded_in_history(tmp_path, monkeypatch, enforce):
     p = _notes(tmp_path)
     tm.update_notes_section(p, "Notes", "deliberate wipe", override="superseded\nsee archive")
     hist = tm.read_history(tmp_path)
-    assert len(hist) == 1 and hist[0]["status"] == "section"
+    assert [(e["status"], e["note"].split(":")[0]) for e in hist] == [("section", "OVERRIDE"), ("section", "TEXT")]   # TEXT: todo_2149
     assert "OVERRIDE: superseded" in hist[0]["note"] and "'Notes'" in hist[0]["note"]
     assert not (tmp_path / ".todo_1398_would_refuse.log").exists()   # an override is not a would-refuse
 
@@ -181,7 +181,7 @@ def test_override_event_is_not_a_status(tmp_path, monkeypatch):
 def test_override_not_needed_is_not_recorded(tmp_path):
     p = _notes(tmp_path, body="small")
     tm.update_notes_section(p, "Notes", "also small", override="just in case")
-    assert not (tmp_path / "history.log").exists()
+    assert "OVERRIDE" not in (tmp_path / "history.log").read_text()
 
 
 def test_override_that_cannot_be_recorded_changes_nothing(tmp_path, monkeypatch):
