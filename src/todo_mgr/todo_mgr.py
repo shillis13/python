@@ -1799,20 +1799,25 @@ def read_history(todo_dir: Path) -> list[dict]:
 # outcomes, and move records. Status readers counted them as statuses, so a Blocked
 # todo that received a comment restored to "comment", and a comment between
 # In_Progress and Reviewing hid the implementer from the separation-of-duties lock
-# (todo_1631 §0, reproduced on a scratch folder). An explicit PSEUDO set, not an
-# allow-list of STATUS_ORDER: live histories also hold older real statuses
-# (Needs_Derivation, Hold, Working, Needs_Research, Design) and unparseable lines,
-# and those must keep behaving exactly as before (Throughline E1).
-# todo_1666 adds "assign" and "reviewer": owner and reviewer changes are events, not statuses.
-# Pseudo kinds are always lowercase; real statuses start with a capital. The app's history
-# reader (todo-updates.ts, todo_1666 app half) relies on that, so keep any new kind lowercase.
-# todo_1398 adds "section": an --override that let a section replace discard most of its content.
-_PSEUDO_STATUSES = frozenset({"comment", "notify", "move", "assign", "reviewer", "section"})
+# (todo_1631 §0, reproduced on a scratch folder). Not an allow-list of STATUS_ORDER:
+# live histories also hold older real statuses (Needs_Derivation, Hold, Working,
+# Needs_Research, Design) and unparseable lines, and those must keep behaving exactly
+# as before (Throughline E1).
+# The rule, for every kind now and later (todo_1665): an event kind starts with a lowercase
+# letter, a real status with a capital. The app's history reader (todo-updates.ts) uses the same
+# rule. A fixed list was used before, so an engine older than a new kind read it as a status; so
+# did "note" lines, which it never listed. Measured on every live history on 2026-12-24: no real
+# status is written in lowercase.
+# Kinds in use: comment, notify, move, assign, reviewer (todo_1666), section (todo_1398: an
+# --override let a section replace discard most of its content), note, commit (todo_1665).
+def _is_event_kind(kind: "str | None") -> bool:
+    """True for a history line that isn't a status change."""
+    return bool(kind) and kind[0].islower()
 
 
 def _status_entries(hist: list[dict]) -> list[dict]:
-    """history entries that are status changes: everything except the pseudo set."""
-    return [e for e in hist if e.get("status") not in _PSEUDO_STATUSES]
+    """history entries that are status changes: everything except events."""
+    return [e for e in hist if not _is_event_kind(e.get("status"))]
 
 
 def _prior_status_before_blocked(todo_dir) -> "str | None":
@@ -2342,6 +2347,145 @@ def ops_history(identifier: str) -> dict:
     except ValueError as e:
         return {"success": False, "error": str(e)}
     return {"success": True, "todo_id": path.name, "history": read_history(path)}
+
+
+# === A todo's commits, by commit ID (todo_1665) ===
+#
+# Two sources, both exact:
+#   label     a commit on the published branch whose message has a "Todo: todo_NNNN" line naming this todo
+#   recorded  a "commit" line in history.log: "<repo name> <full commit ID>"
+# Nothing is inferred from dates or files. Old commits show through their label, so no history needed editing.
+#
+# Published means: on this machine's copy of origin/main, as of its last fetch or push. Git Guardian also makes local
+# commits that are held back and never pushed; they name their todo too, so labels are read from there only.
+
+_PUBLISHED = "refs/remotes/origin/main"
+
+
+def _commit_repos() -> dict[str, Path]:
+    """The repos searched. The name goes into history lines and never changes; the folder may."""
+    return {"ai_root": _AI_ROOT, **{n: _AI_ROOT / n for n in ("ai_general", "ai_comms", "ai_memories", "transcript-adapters")},
+            "bin_python": Path.home() / "bin" / "all_languages" / "python"}
+
+
+# One label line: only todo ids after "Todo:" or "Todos:", with or without the folder's words, separated by commas or spaces. Git's own
+# trailer parser isn't used: it misses the line when a blank line follows it (162 commits in ai_general on 2026-12-24).
+_TODO_ID = r"todo_\d+(?:_[A-Za-z0-9_-]*)?(?![A-Za-z0-9])"
+_TODO_LABEL_RE = re.compile(rf"^Todos?:[ \t]*((?:{_TODO_ID}[ \t]*[,;]?[ \t]*)+)", re.MULTILINE)
+_COMMIT_NOTE_RE = re.compile(r"(\S+) ([0-9a-f]{40})")
+
+
+class CommitReadError(Exception):
+    """A repo could not be read. Never the same thing as "no commits". `code` is git's exit code, if it ran."""
+    code: "int | None" = None
+
+
+def _git_read(repo: Path, *args: str) -> str:
+    """Run one read-only git command in exactly this repo."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}   # an inherited GIT_DIR would redirect it
+    if not (repo / ".git").exists():                                         # git would climb to a parent repo
+        raise CommitReadError("not a git repo here")
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), *args], capture_output=True, env=env, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise CommitReadError(f"git did not run: {type(e).__name__}") from None
+    if r.returncode:
+        error = CommitReadError((r.stderr.decode("utf-8", "replace").strip() or f"git exit {r.returncode}")[:200])
+        error.code = r.returncode
+        raise error
+    return r.stdout.decode("utf-8", "replace")
+
+
+def _is_published(repo: Path, sha: str) -> "bool | None":
+    """Ask git whether the commit is on the published branch. None if git can't say, for example because it lacks the commit."""
+    try:
+        _git_read(repo, "merge-base", "--is-ancestor", sha, _PUBLISHED)
+        return True
+    except CommitReadError as e:
+        return False if e.code == 1 else None
+
+
+def _todo_labels(message: str) -> list[int]:
+    """The todo numbers a commit message names in its Todo: lines, in order, once each."""
+    found = [int(n) for line in _TODO_LABEL_RE.findall(message) for n in re.findall(r"(?:^|[\s,;])todo_(\d+)", line)]
+    return list(dict.fromkeys(found))
+
+
+# Each commit: ID, date, subject, whole message, then git's list of changed entries (--raw), which starts with ":<modes>".
+_COMMIT_FORMAT = ("--raw", "--no-renames", "--format=%x1e%H%x1f%cI%x1f%s%x1f%B%x1f")
+_POINTER_CHANGE_RE = re.compile(r":(?:160000 160000|000000 160000|160000 000000) ")
+
+
+def _parse_commits(text: str) -> list[dict]:
+    out = []
+    for raw in text.split("\x1e"):
+        parts = raw.split("\x1f")
+        if len(parts) == 5:
+            changes = [x for x in parts[4].splitlines() if x.startswith(":")]
+            # A commit that only moves submodule pointers follows the todo's work and isn't part of it (design r2).
+            pointer = bool(changes) and all(_POINTER_CHANGE_RE.match(x) for x in changes)
+            out.append({"sha": parts[0], "ts": parts[1], "subject": parts[2], "message": parts[3], "pointer": pointer})
+    return out
+
+
+def _todo_number(todo_dir: Path) -> "int | None":
+    m = re.match(r"todo_(\d+)(?:_|$)", todo_dir.name)
+    return int(m.group(1)) if m else None
+
+
+def _recorded_commits(todo_dir: Path) -> set[tuple[str, str]]:
+    """{(repo name, commit ID)} from this todo's commit lines."""
+    notes = (_COMMIT_NOTE_RE.fullmatch(e["note"]) for e in read_history(todo_dir) if e["status"] == "commit")
+    return {(m.group(1), m.group(2)) for m in notes if m}
+
+
+def ops_commits(identifier: str) -> dict:
+    """The todo's commits, oldest first: {repo, sha, ts, subject, source, published}.
+
+    source is "recorded" or "label" (see above). published is True or False, or None if it couldn't be checked. ts and
+    subject are None if git doesn't have the commit. `searched` names the repos that were read and `unread` the others,
+    with the reason; `complete` is False if there are any, or if history.log is damaged (todo_1677), so a short list is
+    never mistaken for the whole one.
+    `same_number` names other todos with this number: a label can't tell them apart, so its commits show on each.
+    """
+    todos = load_todos(include_completed=True)
+    try:
+        path = resolve_target(identifier, todos, build_reference_map(todos))
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    number, recorded, repos = _todo_number(path), _recorded_commits(path), _commit_repos()
+    commits, searched, unread = [], [], []
+    unusable = sum(e["status"] == "commit" and not _COMMIT_NOTE_RE.fullmatch(e["note"]) for e in read_history(path))
+    if unusable:
+        unread.append({"repo": "history.log", "error": f"{unusable} commit line(s) without a repo name and full commit ID"})
+    for name in [*repos, *sorted({r for r, _ in recorded} - set(repos))]:
+        mine = {sha for r, sha in recorded if r == name}
+        found: dict[str, dict] = {}
+        try:
+            if name not in repos:
+                raise CommitReadError("not a repo this command knows")
+            if not _git_read(repos[name], "for-each-ref", _PUBLISHED):
+                raise CommitReadError("it has no published branch (origin/main)")
+            if number is not None:
+                text = _git_read(repos[name], "log", _PUBLISHED, "--basic-regexp", f"--grep=^Todos*:.*todo_0*{number}", *_COMMIT_FORMAT)
+                found = {x["sha"]: {**x, "published": True} for x in _parse_commits(text)
+                         if number in _todo_labels(x["message"]) and not x["pointer"]}
+            for sha in mine - set(found):
+                try:
+                    kept = _parse_commits(_git_read(repos[name], "show", *_COMMIT_FORMAT, sha))[0]
+                except (CommitReadError, IndexError):
+                    kept = {}                                                         # git no longer has it
+                found[sha] = {**kept, "published": _is_published(repos[name], sha)}
+            searched.append(name)
+        except CommitReadError as e:
+            unread.append({"repo": name, "error": str(e)})
+            found = {sha: {} for sha in mine}
+        commits += [{"repo": name, "sha": sha, "ts": x.get("ts"), "subject": x.get("subject"),
+                     "source": "recorded" if sha in mine else "label", "published": x.get("published")} for sha, x in found.items()]
+    commits.sort(key=lambda x: (datetime.fromisoformat(x["ts"]).timestamp() if x["ts"] else float("inf"), x["repo"], x["sha"]))
+    same = sorted(p.name for p in todos if p != path and number is not None and _todo_number(p) == number)
+    return {"success": True, "todo_id": path.name, "complete": not unread and _file_error(path, "history.log") is None,
+            "commits": commits, "searched": searched, "unread": unread, "same_number": same}
 
 
 def _comment_recipients(todo, commenter: str) -> list[str]:
@@ -4715,6 +4859,27 @@ def cmd_history(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path])
     return "\n".join(lines)
 
 
+_COMMITS_USAGE = "Usage: commits <ref>"
+
+
+def cmd_commits(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
+    """commits <ref>  — the todo's commits, by commit ID."""
+    if len(args) != 1:
+        return bad_args(_COMMITS_USAGE)
+    result = ops_commits(args[0])
+    if not result["success"]:
+        return ops_failed(result)
+    state = {True: "", False: "  (NOT PUBLISHED)", None: "  (could not be checked)"}
+    lines = [c(f"Commits — {result['todo_id']}", Colors.BOLD)]
+    lines += [f"  {c(x['ts'] or '(no date)', Colors.DIM)}  {x['repo']} {x['sha'][:9]}  {x['subject'] or ''}{state[x['published']]}"
+              for x in result["commits"]] or ["  none found"]
+    lines.append(c(f"  Searched: {', '.join(result['searched']) or 'nothing'}", Colors.DIM))
+    lines += [c(f"  NOT READ: {u['repo']}: {u['error']}", Colors.RED) for u in result["unread"]]
+    if result["same_number"]:
+        lines.append(f"  Note: {', '.join(result['same_number'])} has the same number, so some of these commits may be for that one")
+    return "\n".join(lines)
+
+
 _COMMENT_USAGE = ("Usage: comment <ref> --text <comment> [--session <who>] "
                   "[--reply-to <comment_id>] [--comment-id <8 hex>] [--wait]")
 
@@ -4956,11 +5121,11 @@ def _migrate_backfill_origin(todo_dir: Path, dry_run: bool,
     (typically the notes `**Created:**` date). origin.yml is created if absent
     (source: unknown). Existing origin fields are never overwritten.
 
-    A "section" line (todo_1398 override) is skipped: on a legacy todo with no history it can be
-    the log's first line, and it says nothing about when the todo was created.
+    A "section" line (todo_1398 override) or a "commit" line (todo_1665) is skipped: on a legacy todo
+    with no history it can be the log's first line, and it says nothing about when the todo was created.
     """
     origin = read_origin(todo_dir)
-    hist = [e for e in read_history(todo_dir) if e.get("status") != "section"]
+    hist = [e for e in read_history(todo_dir) if e.get("status") not in ("section", "commit")]
     created = (hist[0]['ts'] if hist else '') or fallback_ts
     src = 'history' if hist else ('notes' if fallback_ts else 'n/a')
     origin_file = todo_dir / 'origin.yml'
@@ -7280,6 +7445,7 @@ def run_command(line: str, interactive: bool = True) -> str | None:
         "reviewer": lambda: cmd_reviewer(args, todos, refs),
         "create-light": lambda: cmd_create_light(args, todos, refs),
         "history": lambda: cmd_history(args, todos, refs),
+        "commits": lambda: cmd_commits(args, todos, refs),
         "comment": lambda: cmd_comment(args, todos, refs),
         "notify-comment": lambda: cmd_notify_comment(args, todos, refs),
         "migrate": lambda: cmd_migrate(args, todos, refs),
@@ -7512,6 +7678,9 @@ def run_json_command(args: list[str]) -> None:
                 result = {"error": "Usage: history <id>"}
             else:
                 result = ops_history(identifier)
+        elif cmd == "commits":
+            identifier = _pop_flag(cmd_args, "--id") or (cmd_args.pop(0) if cmd_args else None)
+            result = {"error": _COMMITS_USAGE} if not identifier or cmd_args else ops_commits(identifier)
         elif cmd == "status":
             note_text = _pop_flag(cmd_args, "--note") or ""
             # todo_0718: carry --override through the --json/MCP path too (dual-path parity with cmd_status).

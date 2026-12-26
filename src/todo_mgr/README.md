@@ -85,6 +85,25 @@ carries a `warning` that the check against approving your own work was skipped o
 
 Nothing repairs or rewrites a damaged file. Fix it by hand.
 
+## A todo's commits
+
+`todo_mgr commits <todo>` lists the commits that serve a todo, by commit ID. Add `--json` for the full record. Each one is either:
+
+- **label:** a published commit with its own `Todo: todo_NNNN` line; or
+- **recorded:** a `commit` line in the todo's history.log.
+
+*Published* means on this machine's copy of `origin/main`; git is asked for each recorded commit. If two todos share a number, a
+label can't tell them apart: its commits show on both, and `same_number` names the other one.
+
+Nothing is guessed from dates or files, and a commit that only moves submodule pointers isn't listed. `searched` names the
+repos that were read. One that can't be read is named under `unread`, and `complete` is then false. It's also false if the
+todo's own history.log is damaged, since recorded commits may be missing. The list of repos is in `_commit_repos()`.
+
+## Kinds of history line
+
+A history.log line is a status change if its kind starts with a capital, and an event if it starts with a lowercase letter
+(`comment`, `assign`, `commit` and so on). Keep any new event kind lowercase: that is the whole rule, here and in the app.
+
 ## Tests
 
 The `test_*.py` files beside `todo_mgr.py` run with pytest from this folder, with

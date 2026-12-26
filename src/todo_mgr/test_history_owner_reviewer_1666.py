@@ -108,8 +108,8 @@ class ReviewerTests(_Root):
 
 class PseudoTests(_Root):
     def test_new_kinds_are_pseudo(self):
-        self.assertIn("assign", tm._PSEUDO_STATUSES)
-        self.assertIn("reviewer", tm._PSEUDO_STATUSES)
+        self.assertTrue(tm._is_event_kind("assign"))
+        self.assertTrue(tm._is_event_kind("reviewer"))
 
     def test_blocked_restore_and_sod_skip_the_new_kinds(self):
         d = self.root / "h"
