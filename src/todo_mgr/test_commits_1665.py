@@ -221,6 +221,20 @@ def test_a_commit_that_only_moves_a_submodule_pointer_is_left_out(w):
     assert shas(tm.ops_commits("todo_1436")) == [both]
 
 
+def test_a_commit_names_the_other_todos_it_is_labelled_for(w):
+    w.commit("x\n\nTodo: todo_1437, todo_1436\nTodo: todo_0019\n\nand todo_1440, only in the text\n")
+    w.commit("y\n\nTodo: todo_1436\n")
+    tm.append_history(w.todo(1436), "commit", note=f"ai_general {'a' * 40}")
+    assert [c["also"] for c in tm.ops_commits("todo_1436")["commits"]] == [[1437, 19], [], []]
+
+
+def test_the_answer_says_where_each_repo_it_read_is(w):
+    assert tm.ops_commits("todo_1436")["folders"] == {name: str(w.repo(name)) for name in ALL}
+    (w.ai / "ai_comms/.git").rename(w.ai / "ai_comms/not_git")
+    r = tm.ops_commits("todo_1436")
+    assert list(r["folders"]) == r["searched"] and "ai_comms" not in r["folders"]
+
+
 # ---- never a short list that looks whole
 
 def test_a_repo_that_cannot_be_read_is_named_and_the_rest_still_come(w):

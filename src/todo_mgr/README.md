@@ -118,6 +118,9 @@ Nothing is guessed from dates or files, and a commit that only moves submodule p
 repos that were read. One that can't be read is named under `unread`, and `complete` is then false. It's also false if the
 todo's own history.log is damaged, since recorded commits may be missing. The list of repos is in `_commit_repos()`.
 
+`folders` says where each repo in `searched` is on this machine, for a program that asks git for more, such as the app's Files
+tab. `also` holds the numbers of the other todos a commit is labelled for (todo_1444).
+
 ## Kinds of history line
 
 A history.log line is a status change if its kind starts with a capital, and an event if it starts with a lowercase letter

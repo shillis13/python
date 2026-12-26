@@ -2459,12 +2459,13 @@ def _recorded_commits(todo_dir: Path) -> set[tuple[str, str]]:
 
 
 def ops_commits(identifier: str) -> dict:
-    """The todo's commits, oldest first: {repo, sha, ts, subject, source, published}.
+    """The todo's commits, oldest first: {repo, sha, ts, subject, source, published, also}.
 
     source is "recorded" or "label" (see above). published is True or False, or None if it couldn't be checked. ts and
     subject are None if git doesn't have the commit. `searched` names the repos that were read and `unread` the others,
     with the reason; `complete` is False if there are any, or if history.log is damaged (todo_1677), so a short list is
-    never mistaken for the whole one.
+    never mistaken for the whole one. `also` holds the other todo numbers a commit is labelled for. `folders` says where each
+    repo in `searched` is on this machine, so that a caller who asks git for more needs no list of its own (todo_1444).
     `same_number` names other todos with this number: a label can't tell them apart, so its commits show on each.
     """
     todos = load_todos(include_completed=True)
@@ -2500,11 +2501,13 @@ def ops_commits(identifier: str) -> dict:
             unread.append({"repo": name, "error": str(e)})
             found = {sha: {} for sha in mine}
         commits += [{"repo": name, "sha": sha, "ts": x.get("ts"), "subject": x.get("subject"),
-                     "source": "recorded" if sha in mine else "label", "published": x.get("published")} for sha, x in found.items()]
+                     "source": "recorded" if sha in mine else "label", "published": x.get("published"),
+                     "also": [n for n in _todo_labels(x.get("message") or "") if n != number]} for sha, x in found.items()]
     commits.sort(key=lambda x: (datetime.fromisoformat(x["ts"]).timestamp() if x["ts"] else float("inf"), x["repo"], x["sha"]))
     same = sorted(p.name for p in todos if p != path and number is not None and _todo_number(p) == number)
     return {"success": True, "todo_id": path.name, "complete": not unread and _file_error(path, "history.log") is None,
-            "commits": commits, "searched": searched, "unread": unread, "same_number": same}
+            "commits": commits, "searched": searched, "unread": unread, "same_number": same,
+            "folders": {name: str(repos[name]) for name in searched}}
 
 
 def _comment_recipients(todo, commenter: str) -> list[str]:
