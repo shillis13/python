@@ -159,7 +159,7 @@ class TextHistory(unittest.TestCase):
                         mock.patch.object(todo_mgr, "append_history", lambda *a, **k: (held.append(str(self.todo.resolve()) in todo_mgr._notes_locks), real(*a, **k))[1]), \
                         contextlib.redirect_stdout(io.StringIO()), \
                         contextlib.suppress(*([FileNotFoundError] if name == "deletes it" else [])):      # the menu can't show it any more
-                    todo_mgr.edit_menu(todo, self.notes)
+                    todo_mgr.edit_menu(todo, self.notes, {}, {})
                 self.assertEqual(len(self.lines()), lines)
                 self.assertEqual(held, [True] * lines)
                 if lines:

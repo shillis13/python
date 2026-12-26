@@ -6082,13 +6082,13 @@ def cmd_edit(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) ->
 
         # Otherwise show menu
         _require_readable(path, "notes.md")   # todo_1677: the menu shows its sections
-        return edit_menu(todo, notes_path)
+        return edit_menu(todo, notes_path, todos, refs)
     
     except ValueError as e:
         return fail(str(e))
 
 
-def edit_menu(todo: Todo, notes_path: Path) -> str:
+def edit_menu(todo: Todo, notes_path: Path, todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
     """Show interactive edit menu.
 
     Supports inline parameters: type 'g api' to add tag directly,
