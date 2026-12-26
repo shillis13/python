@@ -4276,6 +4276,118 @@ def ops_move(identifier: str, new_parent: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
+# === Updates sent (todo_0771): who was told about a todo with Work Mgr's "Send Updates", and when ===
+# A file of its own, NOT a history.log kind (Keystone, 2026-12-25): an engine that doesn't know a kind takes it
+# for a status, and history.log's last line is the todo's "updated" time, so sending would count as a change.
+# One line per send:  <sent at> | <sender> | <recipient>, <recipient> | <changes from> | <changes up to> | <kind>, <kind>
+# The last three say what the message covered: changes of these kinds, from the first time to the second. Anything else was in no
+# message, so whoever hides "nothing new" has to look at them (Tiller, 2026-12-26).
+UPDATES_SENT_FILE = "updates_sent.log"
+_SENT_TODO_RE = re.compile(r"(?:todo|task)_[A-Za-z0-9_-]+")
+_SENT_TO_RE = re.compile(r"[A-Za-z0-9_.:/@-]{1,200}")
+_SENT_KIND_RE = re.compile(r"[a-z][a-z_]{0,29}")
+UPDATES_SENT_KEPT = 50          # how many of a todo's last sends are given back
+
+
+def _aware_time(value: object) -> "datetime | None":
+    """An ISO time with its offset, as local time, or None."""
+    try:
+        t = datetime.fromisoformat(value) if isinstance(value, str) else None
+        return t.astimezone() if t is not None and t.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):               # not a time, or beyond what the calendar holds
+        return None
+
+
+def ops_update_sent(payload: object) -> dict:
+    """Record one round of updates: {"from": <ISO time>, "through": <ISO time>, "kinds": [kind, ...],
+    "sent": [{"todo": id, "to": [recipient, ...]}, ...]}.
+
+    The whole payload is checked before anything is written. After that each todo stands alone: `results` says
+    for each one whether its line was written, and `success` is true only if all were. Tells nobody and
+    changes neither history.log nor the todo's status.
+    """
+    def bad(why: str) -> dict:
+        return {"success": False, "argument_error": True, "error": f"{why}; nothing was recorded"}
+
+    if not isinstance(payload, dict) or set(payload) != {"from", "through", "kinds", "sent"}:
+        return bad('expected {"from": ..., "through": ..., "kinds": [...], "sent": [...]}')
+    since, through = _aware_time(payload["from"]), _aware_time(payload["through"])
+    if since is None or through is None or since > through:
+        return bad('"from" and "through" must be ISO times with their offset, the earlier one first')
+    kinds = payload["kinds"]
+    if not isinstance(kinds, list) or not kinds or not all(isinstance(x, str) and _SENT_KIND_RE.fullmatch(x) for x in kinds):
+        return bad('"kinds" must be a list of kinds of change')
+    items = payload["sent"]
+    if not isinstance(items, list) or not items:
+        return bad('"sent" must be a list with at least one todo')
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"todo", "to"}:
+            return bad('each entry of "sent" needs "todo" and "to", and nothing else')
+        if not isinstance(item["todo"], str) or not _SENT_TODO_RE.fullmatch(item["todo"]):
+            return bad('"todo" must be a todo id')
+        to = item["to"]
+        if not isinstance(to, list) or not to or not all(isinstance(x, str) and _SENT_TO_RE.fullmatch(x) for x in to):
+            return bad('"to" must be a list of session ids or endpoints')
+
+    now = datetime.now().astimezone()
+    upto = min(through, now).isoformat()          # a clock ahead of ours must not hide later changes
+    sender = current_session()
+    todos = load_todos(include_completed=True)
+    refs = build_reference_map(todos)
+    results = []
+    for item in items:
+        try:
+            path = resolve_target(item["todo"], todos, refs, strict=True)
+            line = " | ".join([now.replace(microsecond=0).isoformat(), _hist_escape(sender).replace("|", "/"),
+                               ", ".join(item["to"]), since.isoformat(), upto, ", ".join(kinds)])
+            with notes_lock(path), (path / UPDATES_SENT_FILE).open("ab+") as fh:
+                if fh.tell():                                  # a line that was cut off must not swallow this one
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        line = "\n" + line
+                fh.write((line + "\n").encode("utf-8"))
+            results.append({"todo": item["todo"], "success": True})
+        except (ValueError, OSError) as e:
+            why = str(e) if isinstance(e, ValueError) else f"couldn't write {UPDATES_SENT_FILE} ({e.strerror})"
+            results.append({"todo": item["todo"], "success": False, "error": why})
+    failed = [r["todo"] for r in results if not r["success"]]
+    return {"success": not failed, "results": results,
+            **({"error": f"not recorded for {', '.join(failed)}"} if failed else {})}
+
+
+def _sent_line(line: str) -> "dict | None":
+    """One line of updates_sent.log, or None when it isn't whole."""
+    fields = [f.strip() for f in line.split("|")]
+    if len(fields) != 6 or not fields[1] or not all(_aware_time(fields[i]) for i in (0, 3, 4)):
+        return None
+    to, kinds = fields[2].split(", "), fields[5].split(", ")
+    if not all(_SENT_TO_RE.fullmatch(x) for x in to) or not all(_SENT_KIND_RE.fullmatch(x) for x in kinds):
+        return None
+    return {"at": fields[0], "by": fields[1], "to": to, "from": fields[3], "through": fields[4], "kinds": kinds}
+
+
+def ops_last_updates_sent() -> dict:
+    """The last sends of every todo that has any, newest last, by the todo's FOLDER name: a few numbers belong to two todos,
+    and one of them must not count as told because the other was. A file whose last line can't be read whole is
+    named in `unreadable`, never skipped: the caller must then show the todo, not take it for "nothing new"."""
+    sent, unreadable = {}, []
+    for path in load_todos(include_completed=True):
+        try:
+            data = (path / UPDATES_SENT_FILE).read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            data = b""
+        # An older damaged line is left out: it only means that less counts as told. The last one has to be whole.
+        lines = data[:-1].split(b"\n")[-UPDATES_SENT_KEPT:] if data.endswith(b"\n") else [b""]
+        got = [_sent_line(x.decode("utf-8", "replace")) for x in lines]
+        if got[-1] is None:
+            unreadable.append(path.name)
+        else:
+            sent[path.name] = [x for x in got if x is not None]
+    return {"success": True, "sent": sent, "unreadable": unreadable}
+
+
 def ops_duplicate(identifier: str, new_name: str) -> dict:
     """Duplicate a todo with a new name."""
     if not new_name or not new_name.strip():
@@ -4299,7 +4411,8 @@ def ops_duplicate(identifier: str, new_name: str) -> dict:
             except FileExistsError:
                 return {"success": False, "error": f"Already exists: {new_dir.name}"}
             try:
-                shutil.copytree(path, new_dir, symlinks=True, dirs_exist_ok=True)
+                shutil.copytree(path, new_dir, symlinks=True, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(UPDATES_SENT_FILE))   # nobody was told about the copy (todo_0771)
             except BaseException:           # e.g. a file it may not read: no half-copied todo that looks real
                 shutil.rmtree(new_dir, ignore_errors=True)
                 raise
@@ -7589,6 +7702,20 @@ def run_json_command(args: list[str]) -> None:
                 result = {"error": "Usage: get-section <identifier> <section>"}
             else:
                 result = ops_get_section(ident, sect)
+        elif cmd == "update-sent":
+            # todo_0771: JSON mode only. The payload comes on stdin, so there are no values among the arguments.
+            if cmd_args:
+                result = {"success": False, "argument_error": True,
+                          "error": "Usage: --json update-sent, with the JSON on stdin; nothing was recorded"}
+            else:
+                try:
+                    payload = json.loads(sys.stdin.read())
+                except ValueError:                             # its message would quote the input
+                    payload = None
+                result = ops_update_sent(payload)
+        elif cmd == "last-updates-sent":
+            result = ({"success": False, "argument_error": True, "error": "Usage: --json last-updates-sent"}
+                      if cmd_args else ops_last_updates_sent())
         elif cmd == "check-transition":
             # todo_1392 dual-path: read-only transition preview on the --json/MCP path. Target status is the
             # second positional OR --to; optional --note.

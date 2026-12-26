@@ -109,3 +109,18 @@ A history.log line is a status change if its kind starts with a capital, and an 
 The `test_*.py` files beside `todo_mgr.py` run with pytest from this folder, with
 `PYTHONPATH` set to `src`. Each one creates its own temp todo root, so none of them
 touch the real todos.
+
+## Updates sent (todo_0771)
+
+`updates_sent.log` in a todo's folder says who was told about it with Work Mgr's "Send Updates", and when. One line per
+send: `<sent at> | <sender> | <recipients> | <changes from> | <changes up to> | <kinds>`. The last three say what the message
+covered. A change of another kind, or from another time, was in no message.
+
+- `--json update-sent` records one round for several todos. The JSON comes on stdin:
+  `{"from": "<ISO time>", "through": "<ISO time>", "kinds": ["status"], "sent": [{"todo": "todo_0001_folder_name", "to": ["<session id>"]}]}`. A malformed payload records
+  nothing (exit 2). Otherwise `results` has one entry per todo, and the exit code is 1 if one couldn't be written.
+- `--json last-updates-sent` gives the last 50 sends of every todo that has any, newest last, by folder name, because a few numbers belong
+  to two todos. A damaged file is named in `unreadable`:
+  show that todo, don't take it for "nothing new".
+
+It tells nobody and isn't in `history.log`, so sending doesn't change a todo's "updated" time. `duplicate` leaves it out.
