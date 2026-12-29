@@ -31,7 +31,9 @@ import os
 import re
 import readline
 import shlex
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -1529,30 +1531,26 @@ def _inline_remove_marker(name: str, todo_dir: str = ".", *, suffix: str) -> Non
 
 def _assign_todo(todo_dir: Path, uri: str) -> str:
     """Assign a URI to a todo. Creates/updates assigned.yml."""
-    import yaml
     assigned_file = todo_dir / "assigned.yml"
-    assigned = _read_uri_list(assigned_file)
-    if uri in assigned:
-        return "Already assigned to {}".format(uri)
-    assigned.append(uri)
-    assigned_file.write_text(yaml.dump(assigned, default_flow_style=False))
+    with notes_lock(todo_dir):                                # read and write as one: another writer waits (todo_2203)
+        assigned = _read_uri_list(assigned_file)
+        if uri in assigned:
+            return "Already assigned to {}".format(uri)
+        _write_uri_list(assigned_file, assigned + [uri])
     return "Assigned to {}".format(uri)
 
 
 def _unassign_todo(todo_dir: Path, uri: str) -> str:
     """Remove a URI assignment from a todo."""
-    import yaml
     assigned_file = todo_dir / "assigned.yml"
     if not assigned_file.exists():
         return "Not assigned to {}".format(uri)
-    assigned = _read_uri_list(assigned_file)
-    if uri not in assigned:
-        return "Not assigned to {}".format(uri)
-    assigned.remove(uri)
-    if assigned:
-        assigned_file.write_text(yaml.dump(assigned, default_flow_style=False))
-    else:
-        assigned_file.unlink()
+    with notes_lock(todo_dir):
+        assigned = _read_uri_list(assigned_file)
+        if uri not in assigned:
+            return "Not assigned to {}".format(uri)
+        assigned.remove(uri)
+        _write_uri_list(assigned_file, assigned)
     return "Unassigned from {}".format(uri)
 
 
@@ -1566,18 +1564,21 @@ _REVIEWER_PREFIXES = ("uai://session/", "uai://team/", "uai://project/")
 
 
 def _entity_key(uri: str) -> str:
-    """One spelling per entity: uai://team/<id> and uai://project/<id> compare equal (todo_1419)."""
+    """One spelling per entity: uai://team/<id> and uai://project/<id> compare equal (todo_1419), and so do a session's
+    ID with and without uai://session/ (todo_2203)."""
     if uri.startswith("uai://team/"):
         return "uai://project/" + uri[len("uai://team/"):]
-    return uri
+    return uri if "://" in uri else f"uai://session/{uri}"
 
 
 def _read_uri_list(path: Path) -> list[str]:
     """A YAML list of URIs, or [] when the file is absent or empty. Raises when it can't be read as one."""
-    if not path.exists():
-        return []
+    return _uri_list_from(path.read_text()) if path.exists() else []
+
+
+def _uri_list_from(text: str) -> list[str]:
     import yaml
-    uris = yaml.safe_load(path.read_text()) or []
+    uris = yaml.safe_load(text) or []
     # Anything else used to load as nonsense: a bare string became a list of its letters (todo_1677).
     if not isinstance(uris, list) or not all(isinstance(u, str) for u in uris):
         raise ValueError("expected a list of URIs")
@@ -1585,12 +1586,42 @@ def _read_uri_list(path: Path) -> list[str]:
 
 
 def _write_uri_list(path: Path, uris: list[str]) -> None:
-    """Write the list, or remove the file when it is empty (no leftover files, as assigned.yml)."""
+    """Write the list, or remove the file when it is empty (no leftover files, as assigned.yml). The new file replaces
+    the old one whole, so a stop halfway leaves the old list and never an empty one. Hold the todo's notes_lock from
+    reading the list until here (todo_2203)."""
     import yaml
-    if uris:
-        path.write_text(yaml.dump(uris, default_flow_style=False))
-    elif path.exists():
-        path.unlink()
+    if path.is_symlink():
+        raise ValueError(f"{path.name} is a link; what it points to isn't this todo's own list, so it was not changed")
+    if not uris:
+        path.unlink(missing_ok=True)
+        return
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    # Made here and nowhere else: O_EXCL takes neither a file nor a link that is there already. Private until it's complete.
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(yaml.dump(uris, default_flow_style=False))
+        if mode is not None:
+            tmp.chmod(mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_owners(todo) -> "dict | None":
+    """Both owner lists as they are now, into `todo`; the refusal if a reviewer command may not go on. Under the todo's
+    notes_lock: what was loaded earlier may be old."""
+    import yaml
+    try:
+        if (todo.path / REVIEWER_FILE).is_symlink():
+            raise ValueError(f"{REVIEWER_FILE} is a link; what it points to isn't this todo's own list")
+        todo.assigned = _read_uri_list(todo.path / "assigned.yml")
+        todo.reviewer = _read_uri_list(todo.path / REVIEWER_FILE)
+    except (yaml.YAMLError, OSError, ValueError, RecursionError) as e:
+        return {"success": False, "todo_id": todo.name, "error": f"nothing was changed: {e}"}
+    return None
 
 
 def _valid_reviewer_uri(uri: str) -> bool:
@@ -2237,7 +2268,7 @@ def _tree_member(folder: Path, root: Path) -> bool:
     return _is_todo_dir(folder) and _in_todo_hierarchy(folder, root)
 
 
-def _numbering_root() -> Path:
+def _numbering_root(cur: "Path | None" = None) -> Path:
     """The tree whose numbers a write must not reuse, and whose lock it takes (todo_1921).
 
     Todo numbers are unique across a whole tree. --root may name a folder inside the default tree:
@@ -2247,7 +2278,7 @@ def _numbering_root() -> Path:
     or write. A root outside the default tree is its own store, exactly as given: nothing is inferred
     from folder names or notes.md above it. To work in a separate tree, set TODO_ROOT to that tree
     and use --root for a todo inside it."""
-    cur = CURRENT_ROOT
+    cur = cur or CURRENT_ROOT
     if cur == DEFAULT_ROOT or DEFAULT_ROOT not in cur.parents:
         return cur
     if _tree_member(cur, DEFAULT_ROOT):
@@ -2258,9 +2289,9 @@ def _numbering_root() -> Path:
 
 
 @contextlib.contextmanager
-def _todo_id_lock():
+def _todo_id_lock(root: "Path | None" = None):
     """Exclusive todo-number lock; raises a RuntimeError (IdLockBusy) after the timeout."""
-    with _id_alloc().id_lock(_todo_id_type(), _numbering_root(), timeout=_TODO_ID_LOCK_TIMEOUT_S):
+    with _id_alloc().id_lock(_todo_id_type(), _numbering_root(root), timeout=_TODO_ID_LOCK_TIMEOUT_S):
         yield
 
 
@@ -3577,17 +3608,20 @@ def ops_reviewer_add(identifier: str, uri: str, override: str = "") -> dict:
     todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE, "history.log")
     if err:
         return err
-    if uri in todo.reviewer:
-        return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": todo.reviewer,
-                "already_reviewer": True, "message": f"Already a reviewer: {uri}"}
-    try:
-        overridden = _reviewer_gate(todo, [uri], override, "add")
-    except ReviewerSeparationOfDutiesError as e:
-        return {**_sod_refusal(todo, e), "uri": uri}
-    except ReviewerOverrideAuditError as e:
-        return {**_audit_refusal(todo, e), "uri": uri}
-    reviewers = todo.reviewer + [uri]
-    _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
+    with notes_lock(todo.path):
+        if refusal := _read_owners(todo):
+            return {**refusal, "uri": uri}
+        if uri in todo.reviewer:
+            return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": todo.reviewer,
+                    "already_reviewer": True, "message": f"Already a reviewer: {uri}"}
+        try:
+            overridden = _reviewer_gate(todo, [uri], override, "add")
+        except ReviewerSeparationOfDutiesError as e:
+            return {**_sod_refusal(todo, e), "uri": uri}
+        except ReviewerOverrideAuditError as e:
+            return {**_audit_refusal(todo, e), "uri": uri}
+        reviewers = todo.reviewer + [uri]
+        _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
     logged = append_history(todo.path, "reviewer", note=f"+ {uri}")   # todo_1666
     return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": reviewers,
             "already_reviewer": False, "overridden": overridden, "history": logged,
@@ -3607,13 +3641,16 @@ def ops_reviewer_set(identifier: str, uris: list[str], override: str = "") -> di
     todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE, "history.log")
     if err:
         return err
-    try:
-        overridden = _reviewer_gate(todo, uris, override, "set")
-    except ReviewerSeparationOfDutiesError as e:
-        return _sod_refusal(todo, e)
-    except ReviewerOverrideAuditError as e:
-        return _audit_refusal(todo, e)
-    _write_uri_list(todo.path / REVIEWER_FILE, uris)
+    with notes_lock(todo.path):
+        if refusal := _read_owners(todo):
+            return refusal
+        try:
+            overridden = _reviewer_gate(todo, uris, override, "set")
+        except ReviewerSeparationOfDutiesError as e:
+            return _sod_refusal(todo, e)
+        except ReviewerOverrideAuditError as e:
+            return _audit_refusal(todo, e)
+        _write_uri_list(todo.path / REVIEWER_FILE, uris)
     result = {"success": True, "todo_id": todo.name, "reviewer": uris, "overridden": overridden,
               "message": f"Reviewers set: {', '.join(uris) or '(none)'}"}
     if uris != list(todo.reviewer):   # todo_1666: record a real change only
@@ -3677,14 +3714,170 @@ def ops_reviewer_remove(identifier: str, uri: str) -> dict:
     todo, err = _resolve_todo(identifier, "assigned.yml", REVIEWER_FILE)
     if err:
         return err
-    if uri not in todo.reviewer:
-        return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": todo.reviewer,
-                "not_reviewer": True, "message": f"Not a reviewer: {uri}"}
-    reviewers = [r for r in todo.reviewer if r != uri]
-    _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
+    with notes_lock(todo.path):
+        if refusal := _read_owners(todo):
+            return {**refusal, "uri": uri}
+        if uri not in todo.reviewer:
+            return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": todo.reviewer,
+                    "not_reviewer": True, "message": f"Not a reviewer: {uri}"}
+        reviewers = [r for r in todo.reviewer if r != uri]
+        _write_uri_list(todo.path / REVIEWER_FILE, reviewers)
     logged = append_history(todo.path, "reviewer", note=f"- {uri}")   # todo_1666
     return {"success": True, "todo_id": todo.name, "uri": uri, "reviewer": reviewers,
             "not_reviewer": False, "history": logged, "message": f"Reviewer removed: {uri}"}
+
+
+# === One session's todos to another, in one pass (todo_2203) ===
+
+_MOVE_SESSION_USAGE = "Usage: move-session <old tracking id> <new tracking id> [--dry-run]"
+_MOVED_LISTS = {"assignments": "assigned.yml", "reviewers": REVIEWER_FILE}
+#: A new session's ID. The old one may have any form: 353 of 946 sessions have an older one.
+_SESSION_ID = re.compile(r"\d{8}_\d{6}_[A-Za-z0-9]+_[a-z]+")
+_MOVE_ROUNDS = 4
+#: How long a handover waits for one todo that is being edited. Nobody can create or move a todo meanwhile.
+_MOVE_WAIT_S = 1.0
+
+
+def _open_todo_dirs(root: Path, unread: list[str], vanished: list[str]):
+    """Every todo folder under `root` that isn't Done, at any depth, with its file names. The root's completed/ and trash/
+    are left out; what counts as a todo is todo_1447's rule. Wider than load_todos: it also yields the templates.
+    What can't be listed goes into `unread`, what was gone when its turn came into `vanished`: unknown, not nothing."""
+    def note(e: OSError) -> None:
+        (vanished if isinstance(e, FileNotFoundError) else unread).append(f"{e.filename}: {e.strerror}")
+    for dirpath, dirnames, filenames in os.walk(root, onerror=note):
+        here = Path(dirpath)
+        if here == root:
+            dirnames[:] = sorted(d for d in dirnames if d not in _TODO_CONTAINERS)
+        elif "notes.md" not in filenames and "summary" not in filenames:
+            dirnames[:] = []                                  # not a todo, so nothing beneath it is one
+        else:
+            dirnames.sort()
+            if "Done.status" not in filenames:
+                yield here, filenames
+
+
+def _names_session(path: Path, session_id: str) -> bool:
+    """Whether a list file names this session, however it is spelled. Raises when it may and can't be read as a list."""
+    raw = path.read_bytes()
+    if session_id.encode() not in raw and b"\\" not in raw:   # nearly every file: no YAML parsing needed
+        return False
+    return any(_entity_key(u) == f"uai://session/{session_id}" for u in _uri_list_from(raw.decode()))
+
+
+def _hand_over(todo_dir: Path, kind: str, old: str, new: str, actor: str) -> "tuple[bool, bool]":
+    """(moved, logged): `new` takes the place of `old` in one write, under the lock every writer of these lists takes, so
+    there is never a list with neither. Both files are read here, not taken from the walk. Raises when it may not be done."""
+    needs = ("assigned.yml", REVIEWER_FILE) + (("history.log",) if kind == "reviewers" else ())
+    path, new_uri, is_old = todo_dir / _MOVED_LISTS[kind], f"uai://session/{new}", f"uai://session/{old}"
+    if not todo_dir.is_dir():
+        return False, True                                    # moved away: the next look finds it at its new place
+    with notes_lock(todo_dir, timeout=_MOVE_WAIT_S):
+        _require_readable(todo_dir, *needs)
+        uris = _read_uri_list(path)
+        gone = [u for u in uris if _entity_key(u) == is_old]
+        if not gone or (todo_dir / "Done.status").exists():
+            return False, True                                # given up or finished since the walk: nothing to move
+        had_it = any(_entity_key(u) == new_uri for u in uris)
+        if kind == "reviewers" and not had_it:
+            assigned = _read_uri_list(todo_dir / "assigned.yml")
+            if any(_entity_key(u) == is_old for u in assigned):    # it goes to `new` too, who then may not review
+                raise ValueError("the old session is still assigned to this todo; that has to move first")
+            why = _reviewer_conflicts(todo_dir, new_uri, assigned)
+            if why:                                           # never overridden here: somebody has to pick a reviewer
+                raise ReviewerSeparationOfDutiesError({new_uri: why})
+        kept = [new_uri if _entity_key(u) == new_uri else u for u in uris if u not in gone]
+        _write_uri_list(path, list(dict.fromkeys(kept if had_it else kept + [new_uri])))
+    status = {"assignments": "assign", "reviewers": "reviewer"}[kind]
+    notes = ([] if had_it else [f"+ {new_uri}"]) + [f"- {u}" for u in dict.fromkeys(gone)]
+    return True, all([append_history(todo_dir, status, session=actor, note=n) for n in notes])
+
+
+def ops_move_session(old: str, new: str, *, root: "Path | None" = None, dry_run: bool = False, actor: str = "") -> dict:
+    """Move every open assignment and review of session `old` to session `new`, reading the tree and not each todo by
+    its own program start (todo_2203).
+
+    For "assignments" and "reviewers" the answer has: found, moved, todos (all names), failed (names), gone (names: given
+    up, finished or moved away when it was their turn) and errors ({folder: reason}). `success` is False if anything
+    failed or may have been missed. Running it again finishes the rest. `actor` is who the history names; default
+    current_session().
+
+    Nothing is taken for done unseen: no todo is moved by this tool meanwhile (its lock is held), and it looks again until
+    one whole look finds nothing left and nothing that vanished on the way, such as a folder moved by hand.
+    """
+    old, new = (str(s or "").strip().removeprefix("uai://session/") for s in (old, new))
+    if not old or old == new or "/" in old or len(old.split()) != 1 or not _SESSION_ID.fullmatch(new):
+        return {"success": False, "argument_error": True, "error": _MOVE_SESSION_USAGE}
+    base = Path(root or CURRENT_ROOT).expanduser().resolve()
+    if not base.is_dir():
+        return {"success": False, "error": f"TODO root not found: {base}"}
+    try:
+        with _todo_id_lock(base):
+            return _move_session_locked(base, old, new, dry_run, actor)
+    except (RuntimeError, TodoRootRefused) as e:              # busy, no lock library, or not a todo tree
+        return {"success": False, "error": f"nothing was moved: {e}"}
+
+
+def _move_session_locked(base: Path, old: str, new: str, dry_run: bool, actor: str) -> dict:
+    import yaml
+    unreadable = (yaml.YAMLError, OSError, ValueError, RecursionError)      # as load_todos
+    out = {kind: {"found": 0, "moved": 0, "todos": [], "failed": [], "gone": [], "errors": {}} for kind in _MOVED_LISTS}
+    seen, failed, not_logged = set(), set(), []
+
+    def fail_it(kind: str, todo_dir: Path, why: str) -> None:
+        failed.add((kind, todo_dir))
+        out[kind]["failed"].append(todo_dir.name)
+        out[kind]["errors"][str(todo_dir.relative_to(base))] = why
+
+    for look in range(_MOVE_ROUNDS):
+        unread, vanished, hits = [], [], []
+        for todo_dir, names in _open_todo_dirs(base, unread, vanished):
+            for kind, name in _MOVED_LISTS.items():
+                if name not in names or (kind, todo_dir) in failed:
+                    continue
+                why = ""
+                try:
+                    if not _names_session(todo_dir / name, old):
+                        continue
+                except FileNotFoundError:
+                    vanished.append(f"{todo_dir / name}: gone")
+                    continue
+                except unreadable as e:
+                    why = f"{name} can't be read: {_describe_read_error(e)[0]}"
+                if (kind, todo_dir) not in seen:
+                    seen.add((kind, todo_dir))
+                    out[kind]["found"] += 1
+                    out[kind]["todos"].append(todo_dir.name)
+                if why:
+                    fail_it(kind, todo_dir, why)
+                else:
+                    hits.append((kind, todo_dir))
+        for kind, todo_dir in [] if dry_run else hits:
+            try:
+                moved, logged = _hand_over(todo_dir, kind, old, new, actor)
+            except unreadable as e:
+                fail_it(kind, todo_dir, str(e) or type(e).__name__)
+                continue
+            out[kind]["moved"] += moved
+            if not moved:
+                out[kind]["gone"].append(todo_dir.name)
+            if not logged:
+                not_logged.append(str(todo_dir.relative_to(base)))
+        if not vanished and (dry_run or not hits):
+            break                                             # one whole look with nothing left to do
+    else:
+        for kind, todo_dir in [] if dry_run else hits:
+            if (kind, todo_dir) not in failed:
+                fail_it(kind, todo_dir, "still changing, looked at it several times")
+    n_failed = sum(len(out[kind]["failed"]) for kind in out)
+    unread += [f"{v} (moved or removed while looking)" for v in vanished]
+    result = {"success": not n_failed and not unread, "from": old, "to": new, "dry_run": dry_run, **out}
+    if unread:
+        result["unread"] = unread
+    if not_logged:
+        result["not_logged"] = sorted(set(not_logged))
+    if not result["success"]:
+        result["error"] = "; ".join(filter(None, (n_failed and f"{n_failed} not moved", unread and f"{len(unread)} place(s) can't be looked at")))
+    return result
 
 
 def ops_reviewer_show(identifier: str) -> dict:
@@ -4860,6 +5053,32 @@ def cmd_unassign(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]
     return c(f"Unassigned: {result['uri']} from {result['todo_id']}", Colors.GREEN) + _hist_warn(result)
 
 
+def _parse_move_session(args: list[str]) -> dict:
+    """The answer of move-session for these arguments, for both modes."""
+    ids = [a for a in args if a != "--dry-run"]
+    if len(ids) != 2 or any(a.startswith("-") for a in ids):
+        return {"success": False, "argument_error": True, "error": _MOVE_SESSION_USAGE}
+    return ops_move_session(*ids, dry_run="--dry-run" in args)
+
+
+def cmd_move_session(args: list[str]) -> str:
+    """Move all open assignments and reviews of one session to another (todo_2203)."""
+    r = _parse_move_session(args)
+    if "assignments" not in r:
+        return ops_failed(r)
+    lines = [f"{r['from']} -> {r['to']}" + ("  (dry run: nothing changed)" if r["dry_run"] else "")]
+    for kind, label in (("assignments", "assigned"), ("reviewers", "reviewer of")):
+        k = r[kind]
+        lines.append(f"{label}: {k['found']} found, {k['moved']} moved, {len(k['failed'])} failed"
+                     + (f", {len(k['gone'])} no longer there" if k["gone"] else ""))
+        lines += [f"  {name}" for name in k["todos"]]
+        lines += [f"  NOT MOVED {where}: {why}" for where, why in k["errors"].items()]
+    lines += [f"NOT LISTED {what}" for what in r.get("unread", [])]
+    lines += [f"moved, but not written to history.log: {name}" for name in r.get("not_logged", [])]
+    text = "\n".join(lines)
+    return text if r["success"] else fail(text)
+
+
 def cmd_reviewer(args: list[str], todos: dict[Path, Todo], refs: dict[str, Path]) -> str:
     """Name, replace, remove, preview or list reviewers (todo_1421)."""
     # Contract §2 / DESIGN rule 5: named flags, order-independent, --uri repeatable for `set`
@@ -5517,8 +5736,12 @@ def _reset_notes_locks_after_fork():
 os.register_at_fork(after_in_child=_reset_notes_locks_after_fork)
 
 
+class NotesLockBusy(TimeoutError):
+    """Somebody else kept a todo's notes_lock longer than the caller wanted to wait."""
+
+
 @contextlib.contextmanager
-def notes_lock(todo_path: Path):
+def notes_lock(todo_path: Path, timeout: "float | None" = None):
     """Exclusive lock on one todo's notes.md — across PROCESSES and THREADS.
 
     flock gives cross-process exclusion; the per-path RLock gives cross-thread
@@ -5526,10 +5749,16 @@ def notes_lock(todo_path: Path):
     happens to share the process. The lock file lives beside notes.md and is never
     deleted — unlinking it would let another process create a fresh inode and lock
     something nobody else is holding.
+
+    It waits as long as it takes: an editor holds the lock until its user is done. With `timeout` (seconds) it raises
+    NotesLockBusy instead, for a caller that holds up others meanwhile (todo_2203).
     """
     key = str(todo_path.resolve())
     rl = _notes_rlock(key)
-    rl.acquire()                      # same thread recurses; other threads BLOCK
+    until = None if timeout is None else time.monotonic() + timeout
+    busy = f"{todo_path.name} is being edited (its lock was busy for {timeout:g} s)" if timeout is not None else ""
+    if not rl.acquire(timeout=-1 if timeout is None else timeout):     # same thread recurses; other threads BLOCK
+        raise NotesLockBusy(busy)
     gen = _fork_generation
     try:
         entry = _notes_locks.get(key)
@@ -5537,7 +5766,16 @@ def notes_lock(todo_path: Path):
             lock_path = todo_path / ".notes.lock"
             fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | (0 if until is None else fcntl.LOCK_NB))
+                        break
+                    except BlockingIOError:
+                        if until is None:
+                            raise
+                        if time.monotonic() >= until:
+                            raise NotesLockBusy(busy) from None
+                        time.sleep(0.05)
             except OSError:
                 os.close(fd)
                 raise
@@ -6928,6 +7166,7 @@ HELP_OVERVIEW = """
     {cyan}unassign{reset} <ref> <uri>  Remove a URI assignment
     {cyan}assigned{reset} <ref>  List current assignments
     {cyan}reviewer{reset} add|set|remove|check|show --id <ref> [--uri <uri>]  Name the todo's reviewer(s)
+    {cyan}move-session{reset} <old id> <new id> [--dry-run]  Move all of a session's open todos and reviews to another
     {cyan}complete{reset} <ref>  Mark done and archive
     {cyan}delete{reset} <ref>    Move to trash (alias: rm)
     {cyan}purge{reset} <ref>     Permanently delete (no recovery)
@@ -7457,6 +7696,21 @@ NOT applied: code OVERRIDE_AUDIT_FAILED, exit 1, list unchanged. JSON form: --js
     reviewer show --id IP2
     reviewer remove --id IP2 --uri uai://team/scaffolding
 """,
+    "move-session": """
+{bold}move-session{reset} <old tracking id> <new tracking id> [--dry-run]
+
+Move every open assignment and review of one session to another, in one pass. Takes tracking IDs, not names.
+Done todos, completed/ and trash/ stay as they are; the templates are included.
+
+In each todo one write swaps the old session for the new one, with a history line for each
+(TODO_ACTOR names who did it). If the new session is the todo's assignee or implementer it may not
+review it: that review stays where it is and is named. The same goes for a damaged file.
+Exit code 1 if anything wasn't moved; running it again finishes the rest. --dry-run lists what it finds
+and doesn't foretell refusals. JSON form: --json move-session <old> <new> [--dry-run].
+
+{bold}Examples:{reset}
+    move-session 20260908_134523_181c42ed_cla 20260909_090112_77ab01cd_cla --dry-run
+""",
     "assigned": """
 {bold}assigned{reset} <ref>
 
@@ -7579,6 +7833,9 @@ def run_command(line: str, interactive: bool = True) -> str | None:
         "mv": "move",
     }
     cmd = COMMAND_ALIASES.get(cmd, cmd)
+
+    if cmd == "move-session":
+        return cmd_move_session(args)                         # it reads the todos itself, once (todo_2203)
 
     # Commands that refresh the display cache (refs become current)
     DISPLAY_COMMANDS = {"kanban", "list", "tree", "view", "json", "home", "reload"}
@@ -7960,6 +8217,8 @@ def run_json_command(args: list[str]) -> None:
                 result = {"error": "Usage: assigned <identifier>"}
             else:
                 result = ops_assigned(identifier)
+        elif cmd == "move-session":   # todo_2203
+            result = _parse_move_session(cmd_args)
         elif cmd == "reviewer":   # todo_1421
             override_text = _pop_flag(cmd_args, "--override") or ""
             action = _pop_flag(cmd_args, "--action") or (cmd_args.pop(0) if cmd_args else None)

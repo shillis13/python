@@ -91,8 +91,8 @@ A command that writes the damaged file, or whose check reads it, refuses, and `-
 | Damaged file | What refuses on that todo |
 |---|---|
 | `notes.md` | `set-notes`, `update`, `get-section`, `edit` (menu, title, sections, note), `link` from it, `duplicate`, `migrate` |
-| `assigned.yml`, `reviewer.yml` | status changes, `complete`, `assign`, `unassign`, `reviewer add`, `set` and `remove` |
-| `history.log` | `comment`, `reviewer add` and `set`, `migrate` |
+| `assigned.yml`, `reviewer.yml` | status changes, `complete`, `assign`, `unassign`, `reviewer add`, `set` and `remove`, `move-session` (that todo only) |
+| `history.log` | `comment`, `reviewer add` and `set`, `move-session` (that review only), `migrate` |
 | `origin.yml` | `migrate` |
 | `summary` | nothing |
 
@@ -103,6 +103,16 @@ the reply says nobody was told.
 carries a `warning` that the check against approving your own work was skipped or incomplete.
 
 Nothing repairs or rewrites a damaged file. Fix it by hand.
+
+## One session's todos to another
+
+`todo_mgr move-session <old id> <new id>` moves every open assignment and review of one session to another in one pass
+(todo_2203). A takeover does the same by importing `ops_move_session(old, new, root=..., actor=...)`. `--dry-run` lists what
+it would move. `todo_mgr help move-session` has the rules.
+
+**Who writes `assigned.yml` and `reviewer.yml`** (`assign`, `unassign`, `reviewer add`, `set`, `remove`, `move-session`) holds the
+todo's `notes_lock` from reading the list to replacing it, so two writers can't undo each other, and replaces the file whole
+(`_write_uri_list`). `move-session` also holds the todo-number lock, so no todo is moved while it looks. Take that one first.
 
 ## A todo's commits
 
